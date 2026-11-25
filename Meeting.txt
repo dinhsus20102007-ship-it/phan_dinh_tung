@@ -1,0 +1,85 @@
+Chức năng (Functional vs Non-Functional)
+- Nhận và lưu trữ ảnh y tế
+- Nhận và lưu trữ ảnh kết quả AI
+- View ảnh và kết quả
+
+- Ảnh của 1 lần (1 đơn vị) là bao nhiêu (x-quang 1-N ảnh/ 1 ca) (CT 3 tập ảnh - mỗi tập 300-500 ảnh / 1 ca). Và có yêu cầu về tốc độ xử lý không? 
+- Hệ thống có tổng quát không? 
+- View ảnh 2D hay là 3D (-> plugin của PACS)
+
+=> Chức năng được tự quyết:
+- Chạy được với mẫu bé
+- Đạt tốc độ với mẫu vừa/to (trung bình)
+
+ORTHANC (phần mềm giả lập PACS bệnh viện, dùng cho mục đích học thuật/nghiên cứu - ko dùng cho production) 
+
+view SEG và SR 
+OHIF viewer
+
+Luồng hệ thống (4 bước):
+NHẬN ảnh DICOM (raw - .dcm) -> AI XỬ LÝ (result trung gian - kết quả cần có cái gì?) -> LƯU kết quả (định dạng [...]) trên PACS -> VIEW kết quả trên PACS (dùng cái gì để view)
+=> NHẬN -> XỬ LÝ -> LƯU -> VIEW
+
+-> PACS lưu cái gì? (có những định dạng ko lưu được, ...)
+=> muốn view trên PACS thì lưu như nào? bác sĩ khi view thì kết quả cần có cái gì? dùng cái gì để view? 
+
+=> OHIF Viewer (2D và 3D, SEG và SR)
+
+DICOM là gì?
+CT case (ca ảnh CT):
+1 ca - 1-5 tập ảnh - 200-500 ảnh/tập
+
+DICOM giống ảnh thông thường (encoded) ở chỗ:
+- có một trường lưu bitmap (pixel data)
+- ảnh màu/ảnh ko màu
+
+KHÁC:
+- metadata của encoded thường là thông tin cá nhân 
+- metadata của DICOM thì là template lưu được thông tin bệnh nhân, ca chụp (study), tập ảnh (series), định danh ảnh con (instance), ... trong 1 instance (.dcm)
+
+1 ca CT có 3 tập ảnh, mỗi tập 300 ảnh (1 x 3 x 300 = 900 ảnh)
+=> 900 file .dcm
+mỗi file dcm có các DICOM TAG:
+- pixel data (dữ liệu ảnh)
+- id -> ca? tập? 
+- id instance 
+- metadata khác
+=> máy chụp ra (hệ thống máy chụp) 
+
+Deploy ORTHANC (bước 1):
+- Tìm/hỏi xin/tự sinh dữ liệu DICOM CT (1-5 ca - đủ, thông tin bệnh nhân mã hoá)
+- Chuẩn 3 mẫu (bé - vừa - to)
+- Lưu dicom lên trên PACS (manual, auto) 
+- View dicom raw đấy ở trên PACS đã  (manual)
+
+Nối PACS với luồng xử lý AI (bước 2)
+- Coi AI xong rồi -> chọn 1 cái luồng xử lý đơn giản (ko phải nghĩ - place-holder)
+- Input luồng/model đó là gì?  -> adapter giữa PACS và luồng
+- Chốt output luồng đó cần ra là gì? -> adapter giữa luồng và PACS 
+- Hệ thống nhận ảnh -> tự động chạy ko? -> trigger manual (manual hay auto)
+
+model 2D -> input là 1 lát cắt/ảnh con
+nhận 1 ca trên PACS -> 1 ca gồm nhiều ảnh con
+model 2D -> kết quả nhiều ảnh con => gom lại hay nếm lại lên PACS
+
+model 3D -> input là 1 volume 3D gồm nhiều lát liên tục
+-> output ra kết quả 1 ca luôn (seg 3D -> tách ra từng lát rồi lưu SEG, hay lưu được luôn?)
+
+- 2D trước -> 3D sau
+- quyết định xử lý khi nào? (có ảnh -> xử lý luôn => lợi ở mặt thời gian - chạy song song) (đợi hết ảnh -> xử lý khi xong => lợi model 3D, gom đủ input) 
+
+model 2D seg -> (...) -> ml 3D -> cancer?
+
+LƯU kết quả lại lên PACS (Bước 3):
+- Tức là ở bước 1 mà làm auto (-> script up được data lên PACS) => dùng lại được
+- Kết quả ở ca nào/ tập nào -> đúng vị trí => view đúng logic (PACS nhận đúng)
+
+Làng nghề thủ công: 
+- thuần script chạy (3 script)
+- lưu ở local luôn
+- không log
+
+Hệ thống lại: nên làm sau khi đã có luồng
+=> chạy container (docker)
+=> lưu trong container/lưu storage (MinIO)
+=> log, fallback, check health ...

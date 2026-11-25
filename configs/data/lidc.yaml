@@ -1,0 +1,53 @@
+# 3D training input contract for nnU-Net architecture trained via PyTorch Lightning (Option B).
+# Native-spacing NIfTI volumes remain untouched in data/processed/lidc_full/export/.
+_target_: src.data.lidc_datamodule.LIDCDataModule
+train_manifest: ${paths.root_dir}/data/processed/lidc_full/export_preprocessed/manifests/train.csv
+val_manifest: ${paths.root_dir}/data/processed/lidc_full/export_preprocessed/manifests/validation.csv
+test_manifest: ${paths.root_dir}/data/processed/lidc_full/export_preprocessed/manifests/test.csv
+normalization_stats: ${paths.root_dir}/data/processed/lidc_full/export_preprocessed/normalization_stats.json
+
+spatial_dims: 3
+sample_layout: CDHW
+batch_layout: BCDHW
+in_channels: 1
+
+batch_size: 3
+patch_size: [128, 128, 128]
+patch_sampling: foreground_oversampling_67_33
+foreground_prob: 0.67
+# Switch eval_mode to "full_volume" (batch_size=1) for full-scan sliding-window evaluation.
+eval_mode: patch
+num_workers: 0
+pin_memory: true
+
+ct_dtype: float32
+mask_dtype: uint8
+mask_interpolation: nearest
+
+augment_train: true
+augmentation:
+  p_flip: 0.5
+  p_rot90: 0.5
+  p_affine: 0.3
+  max_angle_deg: 15.0
+  scale_range: [0.9, 1.1]
+  p_noise: 0.15
+  noise_std: 0.05
+  p_intensity: 0.2
+  contrast_range: [0.9, 1.1]
+  brightness_std: 0.05
+
+geometry:
+  volume_policy: resampled_isotropic
+  target_spacing_mm: [1.0, 1.0, 1.0]
+  resampling_owner: offline_simpleitk
+  ct_interpolation: linear
+
+training_export:
+  format: NIfTI
+  extension: .nii.gz
+  dimensions: 3
+
+pacs_export:
+  segmentation: DICOM_SEG
+  report: DICOM_SR
