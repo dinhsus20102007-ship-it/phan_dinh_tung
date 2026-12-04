@@ -5,7 +5,7 @@
 defaults:
   - _self_
   - data: lidc
-  - model: lidc_multitask
+  - model: nnunet
   - callbacks: default
   - logger: null # set logger here or use command line (e.g. `python train.py logger=tensorboard`)
   - trainer: default
