@@ -15,8 +15,10 @@ task_name: "eval"
 tags: ["dev"]
 
 # passing checkpoint path is necessary for evaluation
+ckpt_path: null
+
 model:
-  num_classes: 3
+  num_classes: 2
   net:
     in_channels: 1
     dim: 3

@@ -27,9 +27,19 @@ class SegLitModule(LightningModule):
         self.val_loss = MeanMetric()
         self.test_loss = MeanMetric()
 
-        # for tracking best so far validation accuracy
-        self.val_dice = DiceScore(num_classes=num_classes, include_background=False, input_format="index") #for val/test
-        self.test_dice = DiceScore(num_classes=num_classes, include_background=False, input_format="index")
+        # for tracking best so far validation dice
+        self.val_dice = DiceScore(
+            num_classes=num_classes,
+            include_background=False,
+            average="micro",
+            input_format="index",
+        )
+        self.test_dice = DiceScore(
+            num_classes=num_classes,
+            include_background=False,
+            average="micro",
+            input_format="index",
+        )
         # compare similarity between prediction & mask(real)
         self.val_dice_best = MaxMetric()
 
@@ -45,27 +55,38 @@ class SegLitModule(LightningModule):
         self.val_dice.reset()
         self.val_dice_best.reset()
 
-    def dice_loss(self, logits, y, eps= 1e-5): #for training(backprop)
-        probs = torch.softmax(logits, dim=1)
+    def dice_loss(self, logits: torch.Tensor, y: torch.Tensor, eps: float = 1e-5) -> torch.Tensor:
+        """Compute soft Dice loss across all spatial dimensions (supports 2D and 3D)."""
+        probs = torch.softmax(logits.float(), dim=1)
         y1h = torch.nn.functional.one_hot(y, probs.shape[1]).movedim(-1, 1).float()
         dims = tuple(range(2, probs.ndim))
-        inter = (probs * y1h).sum((2, 3))
-        denom = probs.sum((2, 3)) + y1h.sum((2, 3))
-        return 1 - (2 * inter + eps) / (denom + eps).mean()
+        inter = (probs * y1h).sum(dim=dims)
+        denom = probs.sum(dim=dims) + y1h.sum(dim=dims)
+        return (1.0 - (2.0 * inter + eps) / (denom + eps)).mean()
 
-    def model_step(self, batch):
+    def _unpack_batch(self, batch: Any) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Extract `(image, mask)` tensors from dict or tuple batches and normalize mask shape/dtype."""
+        if isinstance(batch, dict):
+            x, y = batch["image"], batch["mask"]
+        else:
+            x, y = batch
+        if y.ndim == x.ndim and y.shape[1] == 1:
+            y = y.squeeze(1)
+        return x, y.long()
+
+    def model_step(self, batch: Any) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Perform a single model step on a batch of data.
 
-        :param batch: A batch of data (a tuple) containing the input tensor of images and target labels.
+        :param batch: A batch of data (a dict or tuple) containing the input images and target masks.
 
         :return: A tuple containing (in order):
             - A tensor of losses.
             - A tensor of predictions.
             - A tensor of target labels.
         """
-        x, y = batch
+        x, y = self._unpack_batch(batch)
         logits = self.forward(x)
-        loss = self.ce(logits, y)
+        loss = self.ce(logits.float(), y) + self.dice_loss(logits, y)
         preds = torch.argmax(logits, dim=1)
         return loss, preds, y
 
@@ -93,7 +114,9 @@ class SegLitModule(LightningModule):
         self.log("val/dice", self.val_dice, on_step=False, on_epoch=True, prog_bar=True)
 
     def on_validation_epoch_end(self):
-        self.val_dice_best(self.val_dice.compute())
+        val_dice = self.val_dice.compute()
+        if torch.isfinite(val_dice):
+            self.val_dice_best(val_dice)
         self.log("val/dice_best", self.val_dice_best.compute(), sync_dist=True, prog_bar=True)
 
     def test_step(self, batch, batch_idx):
@@ -102,10 +125,6 @@ class SegLitModule(LightningModule):
         self.test_dice(preds, y)
         self.log("test/loss", self.test_loss, on_step=False, on_epoch=True)
         self.log("test/dice", self.test_dice, on_step=False, on_epoch=True)
-
-    def setup(self, stage):
-        if self.hparams.compile and stage == "fit":
-            self.net = torch.compile(self.net)
 
     def setup(self, stage: str) -> None:
         """Lightning hook that is called at the beginning of fit (train + validate), validate,
