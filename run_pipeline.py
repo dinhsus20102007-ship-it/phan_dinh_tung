@@ -92,8 +92,15 @@ def _write_selected_patient_ids(seed_csv: Path, out_txt: Path, dry_run: bool) ->
     print(f"  -> wrote {len(patients)} patient IDs")
 
 
-def _verify_datamodule(preprocessed_root: Path, batch_size: int, dry_run: bool) -> dict[str, Any] | None:
-    print(f"  [helper] live LIDCDataModule check on {_rel(preprocessed_root)} (patch + full_volume)")
+def _verify_datamodule(
+    preprocessed_root: Path,
+    batch_size: int,
+    dry_run: bool,
+    *,
+    dim: str = "2d",
+    save_format: str = "npz",
+) -> dict[str, Any] | None:
+    print(f"  [helper] live LIDCDataModule ({dim}) check on {_rel(preprocessed_root)}")
     if dry_run:
         return None
     sys.path.insert(0, str(ROOT))
@@ -101,19 +108,47 @@ def _verify_datamodule(preprocessed_root: Path, batch_size: int, dry_run: bool) 
 
     manifests = preprocessed_root / "manifests"
     norm_stats = preprocessed_root / "normalization_stats.json"
-    common = dict(
-        train_manifest=manifests / "train.csv",
-        val_manifest=manifests / "validation.csv",
-        test_manifest=manifests / "test.csv",
-        normalization_stats=norm_stats,
-        batch_size=batch_size,
-        patch_size=(128, 128, 128),
-        num_workers=0,
-        pin_memory=False,
-        foreground_prob=0.67,
-        augment_train=True,
-        geometry={"volume_policy": "resampled_isotropic", "target_spacing_mm": [1.0, 1.0, 1.0]},
-    )
+    if dim == "2d":
+        common = dict(
+            train_manifest=manifests / "train.csv",
+            val_manifest=manifests / "validation.csv",
+            test_manifest=manifests / "test.csv",
+            normalization_stats=norm_stats,
+            batch_size=batch_size,
+            patch_size=(256, 256),
+            num_workers=0,
+            pin_memory=False,
+            spatial_dims=2,
+            sample_layout="CHW",
+            batch_layout="BCHW",
+            foreground_prob=0.67,
+            augment_train=True,
+            geometry={"volume_policy": "resampled_isotropic", "target_spacing_mm": [1.0, 1.0, 1.0]},
+            training_export={
+                "format": save_format.upper(),
+                "extension": f".{save_format}",
+                "dimensions": 2,
+            },
+        )
+        full_eval_mode = "full_slice"
+    else:
+        common = dict(
+            train_manifest=manifests / "train.csv",
+            val_manifest=manifests / "validation.csv",
+            test_manifest=manifests / "test.csv",
+            normalization_stats=norm_stats,
+            batch_size=batch_size,
+            patch_size=(128, 128, 128),
+            num_workers=0,
+            pin_memory=False,
+            spatial_dims=3,
+            sample_layout="CDHW",
+            batch_layout="BCDHW",
+            foreground_prob=0.67,
+            augment_train=True,
+            geometry={"volume_policy": "resampled_isotropic", "target_spacing_mm": [1.0, 1.0, 1.0]},
+        )
+        full_eval_mode = "full_volume"
 
     dm_patch = LIDCDataModule(**common, eval_mode="patch")
     dm_patch.setup()
@@ -121,13 +156,15 @@ def _verify_datamodule(preprocessed_root: Path, batch_size: int, dry_run: bool) 
     b_va = next(iter(dm_patch.val_dataloader()))
     b_te = next(iter(dm_patch.test_dataloader()))
 
-    dm_full = LIDCDataModule(**common, eval_mode="full_volume")
+    dm_full = LIDCDataModule(**common, eval_mode=full_eval_mode)
     dm_full.setup("validate")
     dm_full.setup("test")
     b_va_f = next(iter(dm_full.val_dataloader()))
     b_te_f = next(iter(dm_full.test_dataloader()))
 
+    spacing_key = "spacing_xy" if dim == "2d" else "spacing_xyz"
     result = {
+        "dim": dim,
         "train_samples": len(dm_patch.train_dataset),
         "val_samples": len(dm_patch.val_dataset),
         "test_samples": len(dm_patch.test_dataset),
@@ -136,7 +173,7 @@ def _verify_datamodule(preprocessed_root: Path, batch_size: int, dry_run: bool) 
         "patch_test_shape": list(b_te["image"].shape),
         "full_val_shape": list(b_va_f["image"].shape),
         "full_test_shape": list(b_te_f["image"].shape),
-        "spacing_xyz": b_tr["spacing_xyz"][0].tolist(),
+        spacing_key: b_tr[spacing_key][0].tolist(),
         "image_dtype": str(b_tr["image"].dtype),
         "mask_dtype": str(b_tr["mask"].dtype),
     }
@@ -144,7 +181,15 @@ def _verify_datamodule(preprocessed_root: Path, batch_size: int, dry_run: bool) 
     return result
 
 
-def _promote_staging(staging: Path, target: Path, split_seed: int, dry_run: bool) -> None:
+def _promote_staging(
+    staging: Path,
+    target: Path,
+    split_seed: int,
+    dry_run: bool,
+    *,
+    dim: str = "2d",
+    save_format: str = "npz",
+) -> None:
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     backup = target.parent / f"{target.name}_backup_{timestamp}"
     print(f"\n=== PROMOTE: {_rel(staging)} -> {_rel(target)} (backup: {_rel(backup)}) ===")
@@ -164,6 +209,7 @@ def _promote_staging(staging: Path, target: Path, split_seed: int, dry_run: bool
         target / "export" / "probe_report.json",
         target / "export" / "exclusions.csv",
         target / "export_preprocessed" / "summary.json",
+        target / "export_preprocessed_2d" / "summary.json",
     ]
     rewrite_files.extend((target / "export" / "cases").rglob("validation.json"))
     for path in rewrite_files:
@@ -184,7 +230,8 @@ def _promote_staging(staging: Path, target: Path, split_seed: int, dry_run: bool
         [py, "scripts/report_lidc_full_run.py", "--staging-root", str(target)],
         dry_run=False,
     )
-    _verify_datamodule(target / "export_preprocessed", batch_size=3, dry_run=False)
+    prep_subdir = "export_preprocessed_2d" if dim == "2d" else "export_preprocessed"
+    _verify_datamodule(target / prep_subdir, batch_size=3, dry_run=False, dim=dim, save_format=save_format)
     print(f"=== PROMOTE COMPLETE: {_rel(target)} ===")
 
 
@@ -229,11 +276,23 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--legacy-split", type=Path, default=None)
 
     # Processing parameters
+    ap.add_argument("--dim", choices=("2d", "3d"), default="2d",
+                    help="Final preprocessed training output format: '2d' axial slices or '3d' NIfTI volumes.")
     ap.add_argument("--workers", type=int, default=4, help="Worker processes for M3 QC, NIfTI export, and resampling.")
     ap.add_argument("--seed", type=int, default=42, help="Random seed for patient-level 70/15/15 split.")
     ap.add_argument("--probe-count", type=int, default=5, help="Number of probe overlays exported before full export.")
     ap.add_argument("--spacing", type=float, nargs=3, default=[1.0, 1.0, 1.0],
                     help="Target isotropic spacing in mm (x y z) for offline resampling.")
+    ap.add_argument("--keep-native-z", action="store_true",
+                    help="2D mode only: resample x,y only and keep native slice thickness along z before slicing.")
+    ap.add_argument("--save-format", choices=("npz", "npy"), default="npz",
+                    help="2D mode only: slice file format ('npz' compressed or 'npy' pairs).")
+    ap.add_argument("--train-neg-pos-ratio", type=float, default=1.0,
+                    help="2D mode only: max negative slices per positive slice in train (-1 keeps all).")
+    ap.add_argument("--eval-neg-pos-ratio", type=float, default=-1.0,
+                    help="2D mode only: max negative slices per positive slice in val/test (-1 keeps all).")
+    ap.add_argument("--output-shape", type=int, nargs=2, default=None, metavar=("H", "W"),
+                    help="2D mode only: optional fixed HxW slice crop/pad size on disk.")
     ap.add_argument("--batch-size", type=int, default=3, help="Batch size for final DataModule verification.")
     ap.add_argument("--force-qc", action="store_true", help="Pass --force to M3 QC (ignore existing cache).")
     return ap.parse_args(argv)
@@ -276,7 +335,7 @@ def main(argv: list[str] | None = None) -> int:
     qc_figs = qc_root / "figures"
     ann_dir = staging / "annotations"
     export_dir = staging / "export"
-    prep_dir = staging / "export_preprocessed"
+    prep_dir = staging / ("export_preprocessed_2d" if args.dim == "2d" else "export_preprocessed")
 
     seed_csv = in_dir / "cohort_seed.csv"
     avail_index = in_dir / "available_series_index.csv"
@@ -453,21 +512,52 @@ def main(argv: list[str] | None = None) -> int:
             ], args.dry_run)
 
         elif step == "preprocess_nifti":
-            _run_cmd([
-                py, "scripts/preprocess_lidc_nifti.py",
-                "--input-manifests-dir", str(export_dir / "manifests"),
-                "--output-root", str(prep_dir),
-                "--spacing", *(str(v) for v in args.spacing),
-                "--workers", str(args.workers),
-            ], args.dry_run)
+            if args.dim == "2d":
+                cmd = [
+                    py, "scripts/preprocess_lidc_2d.py",
+                    "--input-manifests-dir", str(export_dir / "manifests"),
+                    "--output-root", str(prep_dir),
+                    "--spacing", *(str(v) for v in args.spacing),
+                    "--save-format", args.save_format,
+                    "--train-neg-pos-ratio", str(args.train_neg_pos_ratio),
+                    "--eval-neg-pos-ratio", str(args.eval_neg_pos_ratio),
+                    "--workers", str(args.workers),
+                    "--seed", str(args.seed),
+                ]
+                if args.keep_native_z:
+                    cmd.append("--keep-native-z")
+                if args.output_shape is not None:
+                    cmd.extend(["--output-shape", str(args.output_shape[0]), str(args.output_shape[1])])
+                _run_cmd(cmd, args.dry_run)
+            else:
+                _run_cmd([
+                    py, "scripts/preprocess_lidc_nifti.py",
+                    "--input-manifests-dir", str(export_dir / "manifests"),
+                    "--output-root", str(prep_dir),
+                    "--spacing", *(str(v) for v in args.spacing),
+                    "--workers", str(args.workers),
+                ], args.dry_run)
 
         elif step == "verify_datamodule":
-            _verify_datamodule(prep_dir, batch_size=args.batch_size, dry_run=args.dry_run)
+            _verify_datamodule(
+                prep_dir,
+                batch_size=args.batch_size,
+                dry_run=args.dry_run,
+                dim=args.dim,
+                save_format=args.save_format,
+            )
 
     if args.promote:
         if end_idx < STEPS.index("verify_datamodule"):
             raise ValueError("--promote requires running through the final 'verify_datamodule' step")
-        _promote_staging(staging, _resolve(args.target_dir), split_seed=args.seed, dry_run=args.dry_run)
+        _promote_staging(
+            staging,
+            _resolve(args.target_dir),
+            split_seed=args.seed,
+            dry_run=args.dry_run,
+            dim=args.dim,
+            save_format=args.save_format,
+        )
 
     print(f"\n=== PIPELINE 1 FINISHED in {time.time() - t_all:.1f}s (dry_run={args.dry_run}) ===")
     return 0

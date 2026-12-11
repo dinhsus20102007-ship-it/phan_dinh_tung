@@ -16,9 +16,12 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "scripts"))
 
+import preprocess_lidc_2d as prep2d  # noqa: E402
 import preprocess_lidc_nifti as prep  # noqa: E402
 from src.data.components.lidc_dataset import (  # noqa: E402
+    LIDC2DSliceDataset,
     LIDCNiftiDataset,
+    apply_2d_train_augmentations,
     apply_3d_train_augmentations,
     normalize_ct_hu,
 )
@@ -191,3 +194,109 @@ def test_eval_dataset_rejects_augmentation(tmp_path: Path):
     ct1, m1 = _make_nifti_pair(tmp_path / "d1", "P01", (1.0, 1.0, 1.0), (32, 32, 32))
     with pytest.raises(ValueError, match="online augmentation may only be enabled for training"):
         LIDCNiftiDataset([{"patient_id": "P01", "image": str(ct1), "mask": str(m1)}], random_crop=False, augment=True)
+
+
+def test_offline_2d_slicing_and_train_only_normalization_stats(tmp_path: Path):
+    native_manifests = tmp_path / "native2d" / "manifests"
+    p_tr1_ct, p_tr1_m = _make_nifti_pair(tmp_path / "native2d/c1", "P01", (0.7, 0.7, 2.0), (20, 48, 48), nodule_hu=-100.0)
+    p_tr2_ct, p_tr2_m = _make_nifti_pair(tmp_path / "native2d/c2", "P02", (0.8, 0.8, 1.5), (24, 48, 48), nodule_hu=50.0)
+    p_va_ct, p_va_m = _make_nifti_pair(tmp_path / "native2d/c3", "P03", (0.6, 0.6, 2.5), (18, 48, 48), nodule_hu=999.0)
+    p_te_ct, p_te_m = _make_nifti_pair(tmp_path / "native2d/c4", "P04", (0.6, 0.6, 2.5), (18, 48, 48), nodule_hu=2500.0)
+
+    _write_manifest(native_manifests / "train.csv", [
+        {"patient_id": "P01", "series_uid": "u1", "split": "train", "image": str(p_tr1_ct), "mask": str(p_tr1_m)},
+        {"patient_id": "P02", "series_uid": "u2", "split": "train", "image": str(p_tr2_ct), "mask": str(p_tr2_m)},
+    ])
+    _write_manifest(native_manifests / "validation.csv", [
+        {"patient_id": "P03", "series_uid": "u3", "split": "validation", "image": str(p_va_ct), "mask": str(p_va_m)},
+    ])
+    _write_manifest(native_manifests / "test.csv", [
+        {"patient_id": "P04", "series_uid": "u4", "split": "test", "image": str(p_te_ct), "mask": str(p_te_m)},
+    ])
+
+    out_root = tmp_path / "preprocessed_2d"
+    summary = prep2d.preprocess_cohort_2d(
+        native_manifests,
+        out_root,
+        target_spacing_xyz=(1.0, 1.0, 1.0),
+        save_format="npz",
+        train_neg_pos_ratio=1.0,
+        eval_neg_pos_ratio=-1.0,
+        workers=1,
+    )
+    assert summary["status"] == "PASS"
+    assert summary["spatial_dims"] == 2
+    assert summary["patient_split_leakage"] is False
+
+    stats = json.loads((out_root / "normalization_stats.json").read_text(encoding="utf-8"))
+    assert stats["fit_split"] == "train_only"
+    assert stats["val_test_used_for_fitting"] is False
+    assert stats["raw_fg_max_hu"] <= 60.0
+
+    # Train keeps positive + up to 1x negative slices; val/test keep all slices.
+    assert summary["splits"]["train"]["negative_slices"] <= summary["splits"]["train"]["positive_slices"]
+    assert summary["splits"]["validation"]["negative_slices"] > 0
+    assert summary["splits"]["test"]["negative_slices"] > 0
+
+    # Verify DataModule 2D patch + full_slice modes
+    dm_patch = LIDCDataModule(
+        train_manifest=out_root / "manifests/train.csv",
+        val_manifest=out_root / "manifests/validation.csv",
+        test_manifest=out_root / "manifests/test.csv",
+        batch_size=2,
+        patch_size=(24, 24),
+        spatial_dims=2,
+        sample_layout="CHW",
+        batch_layout="BCHW",
+        normalization_stats=out_root / "normalization_stats.json",
+        augment_train=True,
+        eval_mode="patch",
+        geometry={"volume_policy": "resampled_isotropic", "target_spacing_mm": [1.0, 1.0, 1.0]},
+        training_export={"format": "NPZ", "extension": ".npz", "dimensions": 2},
+    )
+    dm_patch.setup()
+    b_tr = next(iter(dm_patch.train_dataloader()))
+    b_va = next(iter(dm_patch.val_dataloader()))
+    assert list(b_tr["image"].shape) == [2, 1, 24, 24] and b_tr["image"].dtype == torch.float32
+    assert list(b_va["mask"].shape) == [2, 1, 24, 24] and b_va["mask"].dtype == torch.uint8
+
+    dm_full = LIDCDataModule(
+        train_manifest=out_root / "manifests/train.csv",
+        val_manifest=out_root / "manifests/validation.csv",
+        test_manifest=out_root / "manifests/test.csv",
+        batch_size=4,
+        patch_size=(24, 24),
+        spatial_dims=2,
+        sample_layout="CHW",
+        batch_layout="BCHW",
+        normalization_stats=out_root / "normalization_stats.json",
+        augment_train=True,
+        eval_mode="full_slice",
+        geometry={"volume_policy": "resampled_isotropic", "target_spacing_mm": [1.0, 1.0, 1.0]},
+        training_export={"format": "NPZ", "extension": ".npz", "dimensions": 2},
+    )
+    dm_full.setup()
+    b_va_full = next(iter(dm_full.val_dataloader()))
+    assert dm_full.val_dataloader().batch_size == 1
+    assert b_va_full["image"].ndim == 4 and b_va_full["image"].shape[:2] == (1, 1)
+
+
+def test_2d_train_augmentations_preserve_shapes_dtypes_and_binary_mask():
+    ct = np.random.default_rng(0).normal(0.0, 1.0, size=(48, 48)).astype(np.float32)
+    mask = np.zeros((48, 48), dtype=np.uint8)
+    mask[16:32, 16:32] = 1
+    rng = np.random.default_rng(42)
+    ct_aug, mask_aug = apply_2d_train_augmentations(
+        ct, mask, rng, {"p_flip": 1.0, "p_rot90": 1.0, "p_affine": 1.0, "p_noise": 1.0, "p_intensity": 1.0}
+    )
+    assert ct_aug.shape == ct.shape and ct_aug.dtype == np.float32
+    assert mask_aug.shape == mask.shape and mask_aug.dtype == np.uint8
+    assert set(np.unique(mask_aug)).issubset({0, 1})
+    assert mask_aug.sum() > 0
+
+
+def test_2d_eval_dataset_rejects_augmentation(tmp_path: Path):
+    npz_path = tmp_path / "slice_0000.npz"
+    np.savez_compressed(npz_path, image=np.zeros((32, 32), dtype=np.float32), mask=np.zeros((32, 32), dtype=np.uint8))
+    with pytest.raises(ValueError, match="online augmentation may only be enabled for training"):
+        LIDC2DSliceDataset([{"patient_id": "P01", "image": str(npz_path), "mask": str(npz_path)}], random_crop=False, augment=True)
