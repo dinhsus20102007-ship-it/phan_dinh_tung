@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "scripts"))
 
+import export_biomedparse_2d as exp_bp2d  # noqa: E402
 import preprocess_lidc_2d as prep2d  # noqa: E402
 import preprocess_lidc_nifti as prep  # noqa: E402
 from src.data.components.lidc_dataset import (  # noqa: E402
@@ -300,3 +301,35 @@ def test_2d_eval_dataset_rejects_augmentation(tmp_path: Path):
     np.savez_compressed(npz_path, image=np.zeros((32, 32), dtype=np.float32), mask=np.zeros((32, 32), dtype=np.uint8))
     with pytest.raises(ValueError, match="online augmentation may only be enabled for training"):
         LIDC2DSliceDataset([{"patient_id": "P01", "image": str(npz_path), "mask": str(npz_path)}], random_crop=False, augment=True)
+
+
+def test_export_biomedparse_2d_format(tmp_path: Path):
+    native_manifests = tmp_path / "native_bp" / "manifests"
+    p_tr_ct, p_tr_m = _make_nifti_pair(tmp_path / "native_bp/c1", "LIDC-IDRI-0001", (0.7, 0.7, 2.0), (16, 48, 48), nodule_hu=-100.0)
+    p_va_ct, p_va_m = _make_nifti_pair(tmp_path / "native_bp/c2", "LIDC-IDRI-0002", (0.7, 0.7, 2.0), (16, 48, 48), nodule_hu=-50.0)
+    p_te_ct, p_te_m = _make_nifti_pair(tmp_path / "native_bp/c3", "LIDC-IDRI-0003", (0.7, 0.7, 2.0), (16, 48, 48), nodule_hu=0.0)
+
+    _write_manifest(native_manifests / "train.csv", [
+        {"patient_id": "LIDC-IDRI-0001", "series_uid": "1.2.3.45678901", "split": "train", "image": str(p_tr_ct), "mask": str(p_tr_m)},
+    ])
+    _write_manifest(native_manifests / "validation.csv", [
+        {"patient_id": "LIDC-IDRI-0002", "series_uid": "1.2.3.45678902", "split": "validation", "image": str(p_va_ct), "mask": str(p_va_m)},
+    ])
+    _write_manifest(native_manifests / "test.csv", [
+        {"patient_id": "LIDC-IDRI-0003", "series_uid": "1.2.3.45678903", "split": "test", "image": str(p_te_ct), "mask": str(p_te_m)},
+    ])
+
+    prep_2d_root = tmp_path / "prep_2d"
+    prep2d.preprocess_cohort_2d(native_manifests, prep_2d_root, train_neg_pos_ratio=1.0, eval_neg_pos_ratio=1.0, workers=1)
+
+    bp_root = tmp_path / "biomedparse_2d"
+    summary = exp_bp2d.export_biomedparse_2d(prep_2d_root, bp_root)
+    assert summary["status"] == "PASS"
+    for split in ("train", "val", "test"):
+        payload = json.loads((bp_root / f"{split}.json").read_text(encoding="utf-8"))
+        assert payload["annotations"]
+        ann = payload["annotations"][0]
+        assert ann["file_name"].endswith("_CT_lung.png")
+        assert ann["mask_file"].endswith("_CT_lung_lung+nodule.png")
+        assert (bp_root / split / ann["file_name"]).is_file()
+        assert (bp_root / f"{split}_mask" / ann["mask_file"]).is_file()
