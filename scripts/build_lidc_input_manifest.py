@@ -32,6 +32,14 @@ def rooted(path: Path) -> Path:
     return path.resolve() if path.is_absolute() else (ROOT / path).resolve()
 
 
+def _rel_or_abs(path: Path) -> str:
+    resolved = path.resolve()
+    try:
+        return str(resolved.relative_to(ROOT)).replace("\\", "/")
+    except ValueError:
+        return str(resolved).replace("\\", "/")
+
+
 def read_csv(path: Path) -> list[dict[str, str]]:
     with path.open(newline="", encoding="utf-8-sig") as stream:
         return list(csv.DictReader(stream))
@@ -207,8 +215,10 @@ def build_seed(
         if report_state == "both":
             both_uids.add(uid)
         paths = observed.get("paths", "").split(";") if observed else []
-        parent_dirs = {str((ROOT / Path(p)).parent.relative_to(raw_root)).replace("\\", "/")
-                       for p in paths if p}
+        parent_dirs = {
+            str(((Path(p) if Path(p).is_absolute() else ROOT / Path(p)).resolve().parent).relative_to(raw_root)).replace("\\", "/")
+            for p in paths if p
+        }
         folder = next(iter(parent_dirs)) if len(parent_dirs) == 1 else ""
         if len(parent_dirs) > 1:
             raw_status, available = "inconsistent_or_duplicate", False
@@ -233,7 +243,7 @@ def build_seed(
             "raw_availability_status": raw_status, "download_merge_status": report_state,
             "report_disk_discrepancy": str((report_state == "both") != available).lower(),
             "source_folder": folder,
-            "dicom_dir": str(dicom_dir.relative_to(ROOT)).replace("\\", "/") if dicom_dir else "",
+            "dicom_dir": _rel_or_abs(dicom_dir) if dicom_dir else "",
             "expected_n_files": expected_files, "actual_n_files": actual_files,
             "unique_sop_uid_count": unique_sops,
             "expected_n_files_source": expected_source,
@@ -241,9 +251,9 @@ def build_seed(
             "split_assignment_source": split_assignment_source,
             "pilot_index_present": str(uid in pilot_map).lower() if pilot_map else "",
             "cohort_source_uid_count": len(selected_uids), "cohort_uid_sha256": uid_digest(selected_uids),
-            "download_report": str(download_report.relative_to(ROOT)).replace("\\", "/") if download_report and download_report.is_file() else "",
-            "tcia_manifest": str(tcia_manifest.relative_to(ROOT)).replace("\\", "/"),
-            "tcia_metadata": str(tcia_metadata.relative_to(ROOT)).replace("\\", "/"),
+            "download_report": _rel_or_abs(download_report) if download_report and download_report.is_file() else "",
+            "tcia_manifest": _rel_or_abs(tcia_manifest),
+            "tcia_metadata": _rel_or_abs(tcia_metadata),
         })
         if available:
             available_rows.append({
@@ -306,7 +316,7 @@ def _consensus_status(row: dict[str, str], annotation_root: Path, m2: dict[str, 
         if count == 0:
             return "empty", f"consensus_gt50_empty_unverified:{rel}", [], 0
         voxel_count += count
-        collected.append(str(path.relative_to(ROOT)).replace("\\", "/"))
+        collected.append(_rel_or_abs(path))
     return "verified", "", collected, voxel_count
 
 
@@ -397,12 +407,12 @@ def finalize_manifest(
                 float(m2.get("spacing_x")), float(m2.get("spacing_y")), float(m2.get("dz_median"))
             ]) if m2 and m2.get("spacing_x") and m2.get("spacing_y") and m2.get("dz_median") else "",
             "m2_shape_zyx": json.dumps([int(float(m2.get("n_slices"))), int(float(m2.get("rows"))), int(float(m2.get("cols")))]) if m2 and all(m2.get(k) for k in ("n_slices", "rows", "cols")) else "",
-            "qc_run": str(qc_csv.relative_to(ROOT)).replace("\\", "/"),
+            "qc_run": _rel_or_abs(qc_csv),
             "qc_preprocessing_version": qc.get("preprocessing_version", "") if qc else "",
             "qc_cache_schema_version": qc.get("cache_schema_version", "") if qc else "",
             "qc_status": qc_status, "qc_reason": qc_reason,
             "padding_status": padding_status, "hu_transform_status": hu_status,
-            "padding_artifact_dir": str((qc_root / QC_VERSION_TAG / f"padding_masks_{QC_VERSION_TAG}" / patient / uid).relative_to(ROOT)).replace("\\", "/") if base["source_status"] == "available" else "",
+            "padding_artifact_dir": _rel_or_abs(qc_root / QC_VERSION_TAG / f"padding_masks_{QC_VERSION_TAG}" / patient / uid) if base["source_status"] == "available" else "",
             "annotation_uid_status": ann.get("uid_status", "missing") if ann else "missing",
             "annotation_status": ann.get("mask_status", "missing") if ann else "missing",
             "annotation_reason": (ann.get("annotation_failure_reason") or ann.get("reason", "")) if ann else "",
@@ -426,10 +436,10 @@ def finalize_manifest(
         "available_dicom_uids": len(available_uids), "qc_uid_count": len(qc_by_uid),
         "eligible_series": len(eligible_rows), "excluded_series": len(result_rows)-len(eligible_rows),
         "eligible_by_split": {s: sum(r["split"] == s for r in eligible_rows) for s in ("train", "validation", "test")},
-        "manifest_path": str(output_csv.relative_to(ROOT)).replace("\\", "/"),
-        "qc_root": str(qc_root.relative_to(ROOT)).replace("\\", "/"),
+        "manifest_path": _rel_or_abs(output_csv),
+        "qc_root": _rel_or_abs(qc_root),
         "qc_run_version": QC_VERSION_TAG,
-        "split_source": str(split_csv.relative_to(ROOT)).replace("\\", "/") if split_csv else "approved_split_from_seed",
+        "split_source": _rel_or_abs(split_csv) if split_csv else "approved_split_from_seed",
         "uid_sha256": digest,
     }
 

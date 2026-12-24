@@ -258,6 +258,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                     help="Seed for deterministic CT patient selection from the TCIA digest.")
     ap.add_argument("--skip-download", action="store_true",
                     help="Select cohort and verify local disk without making network download calls.")
+    ap.add_argument("--use-local-only", action="store_true",
+                    help="Use only valid LIDC-IDRI lung CT series already present in --raw-dicom (implies --skip-download).")
     ap.add_argument("--download-workers", type=int, default=4,
                     help="Parallel threads when downloading missing CT series from TCIA REST API.")
     ap.add_argument("--nbia-cli", type=Path, default=None,
@@ -377,6 +379,8 @@ def main(argv: list[str] | None = None) -> int:
                 cmd.extend(["--n-patients", str(args.n_patients)])
             if args.skip_download:
                 cmd.append("--skip-download")
+            if args.use_local_only:
+                cmd.append("--use-local-only")
             if args.nbia_cli is not None:
                 cmd.extend(["--backend", "nbia-cli", "--nbia-cli", str(_resolve(args.nbia_cli))])
             _run_cmd(cmd, args.dry_run)

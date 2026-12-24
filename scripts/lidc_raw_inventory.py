@@ -13,6 +13,20 @@ import pydicom
 
 ROOT = Path(__file__).resolve().parents[1]
 HEADER_TAGS = ["PatientID", "StudyInstanceUID", "SeriesInstanceUID", "SOPInstanceUID", "Modality"]
+SKIP_DIRS = {"venv", ".venv", ".git", ".downloading", "__pycache__"}
+
+
+def _rel_or_abs(path: Path) -> str:
+    resolved = path.resolve()
+    try:
+        return resolved.relative_to(ROOT).as_posix()
+    except ValueError:
+        return resolved.as_posix()
+
+
+def _resolve_inv_path(raw_path: str) -> Path:
+    p = Path(raw_path)
+    return p if p.is_absolute() else (ROOT / p)
 
 
 def classify_availability(*, actual: int, unique_sops: int, expected: int,
@@ -48,13 +62,17 @@ def classify_sop_reference(series_uid: str, sop_uid: str,
 
 def inventory(raw_root: Path, out_dir: Path) -> dict[str, Any]:
     raw_root, out_dir = raw_root.resolve(), out_dir.resolve()
-    files = sorted(raw_root.rglob("*.dcm"))
+    files = sorted(
+        path
+        for path in raw_root.rglob("*.dcm")
+        if not any(part in SKIP_DIRS for part in path.relative_to(raw_root).parts[:-1])
+    )
     records: list[dict[str, str]] = []
     errors = []
     by_sop: dict[str, list[dict[str, str]]] = defaultdict(list)
     by_series: dict[str, list[dict[str, str]]] = defaultdict(list)
     for path in files:
-        rel = path.relative_to(ROOT).as_posix()
+        rel = _rel_or_abs(path)
         try:
             ds = pydicom.dcmread(str(path), stop_before_pixels=True, force=True, specific_tags=HEADER_TAGS)
             record = {"patient_id": str(getattr(ds, "PatientID", "")),
@@ -168,7 +186,7 @@ def audit_roster(inventory_result: dict[str, Any], tcia_path: Path, metadata_pat
                                        study_ok=len(observed_studies) == 1 and bool(observed_studies),
                                        modality_ok=observed_modalities == {"CT"},
                                        header_ok=all(r["header_read_status"] == "ok" for r in observed))
-        actual_size_bytes = sum(Path(ROOT / r["path"]).stat().st_size for r in observed)
+        actual_size_bytes = sum(_resolve_inv_path(r["path"]).stat().st_size for r in observed)
         source_size_raw = meta.get("FileSize") or meta.get("File Size") or 0
         source_size_bytes = int(float(source_size_raw)) if source_size_raw else 0
         merge_state = report.get("_merge") or ("both" if status == "complete_count_uid_unique" else "left_only")
