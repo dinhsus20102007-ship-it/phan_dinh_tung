@@ -58,6 +58,42 @@ def minmax(x: np.ndarray) -> np.ndarray:
     return np.zeros_like(x, dtype=np.float32) if hi - lo < 1e-6 else (x - lo) / (hi - lo + 1e-6)
 
 
+def estimate_lung_fraction(ct_hu: np.ndarray) -> tuple[float, int]:
+    """Estimate lung parenchyma fraction inside the body mask from a 2D axial CT slice in HU.
+
+    Excludes external air connected to the image borders (HU <= -500), then counts internal
+    voxels in the standard lung parenchyma window [-950, -300] HU.
+    """
+    from scipy.ndimage import binary_fill_holes, label as nd_label
+
+    ct = np.asarray(ct_hu, dtype=np.float32)
+    if not np.isfinite(ct).any():
+        return 0.0, 0
+
+    air = ct <= -500.0
+    # Mark external air regions touching the 2D image border.
+    border_mask = np.zeros_like(air, dtype=bool)
+    border_mask[0, :] = True
+    border_mask[-1, :] = True
+    border_mask[:, 0] = True
+    border_mask[:, -1] = True
+
+    labeled, n_comp = nd_label(air)
+    if n_comp > 0:
+        border_labels = np.unique(labeled[border_mask & air])
+        ext_air = np.isin(labeled, border_labels)
+    else:
+        ext_air = np.zeros_like(air, dtype=bool)
+
+    body = binary_fill_holes(~ext_air)
+    body_px = int(body.sum())
+    if body_px < 100:
+        return 0.0, 0
+
+    lung_px = int((body & (ct >= -950.0) & (ct <= -300.0)).sum())
+    return float(lung_px / body_px), lung_px
+
+
 def starts(length: int, size: int = 256, stride: int = 192) -> list[int]:
     if length <= size:
         return [0]
@@ -211,6 +247,72 @@ def _safe_mean(series: pd.Series) -> float | None:
     return None if np.isnan(val) else val
 
 
+def summarize_subset(sub_df: pd.DataFrame, *, split: str, domain: str) -> tuple[pd.DataFrame, dict[str, Any]]:
+    if sub_df.empty:
+        return pd.DataFrame(), {
+            "split": split,
+            "domain": domain,
+            "total_patients": 0,
+            "patients_with_nodule": 0,
+            "patients_with_neg_slices": 0,
+            "total_slices": 0,
+            "total_pos_slices": 0,
+            "total_neg_slices": 0,
+            "patient_macro_dice_on_pos": None,
+            "patient_macro_iou_on_pos": None,
+            "patient_macro_pooled_dice_on_pos": None,
+            "patient_macro_pooled_iou_on_pos": None,
+            "patient_macro_pos_slice_recall": None,
+            "patient_macro_pos_slice_overlap_recall": None,
+            "case_detection_rate_any": None,
+            "case_detection_rate_overlap": None,
+            "patient_macro_neg_fp_rate": None,
+            "patient_macro_neg_fp_regions_per_slice": None,
+            "patient_macro_neg_fp_mean_pixels": None,
+            "slice_micro_dice_on_pos": None,
+            "slice_micro_iou_on_pos": None,
+            "slice_micro_neg_fp_rate": None,
+            "slice_micro_neg_fp_regions_per_slice": None,
+        }
+
+    patient_df = (
+        sub_df.groupby("patient_id", sort=True)
+        .apply(evaluate_patient, include_groups=False)
+        .reset_index()
+    )
+    pos_patients = patient_df[patient_df["n_pos_slices"] > 0]
+    neg_patients = patient_df[patient_df["n_neg_slices"] > 0]
+    pos_slices_all = sub_df[sub_df["gt_has_nodule"]]
+    neg_slices_all = sub_df[~sub_df["gt_has_nodule"]]
+
+    summary: dict[str, Any] = {
+        "split": split,
+        "domain": domain,
+        "total_patients": int(len(patient_df)),
+        "patients_with_nodule": int(len(pos_patients)),
+        "patients_with_neg_slices": int(len(neg_patients)),
+        "total_slices": int(len(sub_df)),
+        "total_pos_slices": int(len(pos_slices_all)),
+        "total_neg_slices": int(len(neg_slices_all)),
+        "patient_macro_dice_on_pos": _safe_mean(pos_patients["pos_dice_mean"]),
+        "patient_macro_iou_on_pos": _safe_mean(pos_patients["pos_iou_mean"]),
+        "patient_macro_pooled_dice_on_pos": _safe_mean(pos_patients["pos_dice_pooled"]),
+        "patient_macro_pooled_iou_on_pos": _safe_mean(pos_patients["pos_iou_pooled"]),
+        "patient_macro_pos_slice_recall": _safe_mean(pos_patients["pos_slice_recall"]),
+        "patient_macro_pos_slice_overlap_recall": _safe_mean(pos_patients["pos_slice_overlap_recall"]),
+        "case_detection_rate_any": _safe_mean(pos_patients["patient_detected_any"].astype(float)) if len(pos_patients) else None,
+        "case_detection_rate_overlap": _safe_mean(pos_patients["patient_detected_overlap"].astype(float)) if len(pos_patients) else None,
+        "patient_macro_neg_fp_rate": _safe_mean(neg_patients["neg_fp_rate"]),
+        "patient_macro_neg_fp_regions_per_slice": _safe_mean(neg_patients["neg_fp_regions_per_slice"]),
+        "patient_macro_neg_fp_mean_pixels": _safe_mean(neg_patients["neg_fp_mean_pixels"]),
+        "slice_micro_dice_on_pos": _safe_mean(pos_slices_all["dice_pos"]),
+        "slice_micro_iou_on_pos": _safe_mean(pos_slices_all["iou_pos"]),
+        "slice_micro_neg_fp_rate": _safe_mean(neg_slices_all["pred_has_nodule"]),
+        "slice_micro_neg_fp_regions_per_slice": _safe_mean(neg_slices_all["fp_regions"]),
+    }
+    return patient_df, summary
+
+
 def run_inference(args: argparse.Namespace) -> int:
     import torch
     import torch.nn as nn
@@ -307,6 +409,13 @@ def run_inference(args: argparse.Namespace) -> int:
             break
         _, pid = _format_patient_id(r["patient_id"])
         img, gt = _load_slice(r, manifest_dir)
+        lung_frac, lung_px = estimate_lung_fraction(img)
+        is_lung = bool(lung_frac >= args.lung_min_frac and lung_px >= args.lung_min_pixels)
+        domain = "lung" if is_lung else "non_lung"
+
+        if args.domain_filter != "all" and domain != args.domain_filter:
+            continue
+
         img01 = minmax(img)
         pred = predict_slice(img01).astype(np.uint8)
 
@@ -338,6 +447,10 @@ def run_inference(args: argparse.Namespace) -> int:
             "series_uid": r["series_uid"],
             "split": r.get("split", "unknown"),
             "slice_idx": slice_idx,
+            "is_lung_slice": is_lung,
+            "lung_fraction": round(lung_frac, 6),
+            "lung_pixels": lung_px,
+            "domain": domain,
             "gt_has_nodule": gt_px > 0,
             "pred_has_nodule": pred_px > 0,
             "predicted_pixels": pred_px,
@@ -356,40 +469,32 @@ def run_inference(args: argparse.Namespace) -> int:
             print(f"  [{idx + 1}/{total}] processed")
 
     results = pd.DataFrame(records)
-    patient_df = (
-        results.groupby("patient_id", sort=True)
-        .apply(evaluate_patient, include_groups=False)
-        .reset_index()
-    )
+    if results.empty:
+        print(f"No slices matched domain_filter={args.domain_filter!r}.")
+        return 0
 
-    pos_patients = patient_df[patient_df["n_pos_slices"] > 0]
-    neg_patients = patient_df[patient_df["n_neg_slices"] > 0]
-    pos_slices_all = results[results["gt_has_nodule"]]
-    neg_slices_all = results[~results["gt_has_nodule"]]
+    lung_df = results[results["domain"] == "lung"].copy()
+    non_lung_df = results[results["domain"] == "non_lung"].copy()
+
+    patient_df, overall_summary = summarize_subset(results, split=args.split, domain="all")
+    lung_patient_df, lung_summary = summarize_subset(lung_df, split=args.split, domain="lung")
+    non_lung_patient_df, non_lung_summary = summarize_subset(non_lung_df, split=args.split, domain="non_lung")
 
     summary: dict[str, Any] = {
-        "split": args.split,
-        "total_patients": int(len(patient_df)),
-        "patients_with_nodule": int(len(pos_patients)),
-        "patients_with_neg_slices": int(len(neg_patients)),
-        "total_slices": int(len(results)),
-        "total_pos_slices": int(len(pos_slices_all)),
-        "total_neg_slices": int(len(neg_slices_all)),
-        "patient_macro_dice_on_pos": _safe_mean(pos_patients["pos_dice_mean"]),
-        "patient_macro_iou_on_pos": _safe_mean(pos_patients["pos_iou_mean"]),
-        "patient_macro_pooled_dice_on_pos": _safe_mean(pos_patients["pos_dice_pooled"]),
-        "patient_macro_pooled_iou_on_pos": _safe_mean(pos_patients["pos_iou_pooled"]),
-        "patient_macro_pos_slice_recall": _safe_mean(pos_patients["pos_slice_recall"]),
-        "patient_macro_pos_slice_overlap_recall": _safe_mean(pos_patients["pos_slice_overlap_recall"]),
-        "case_detection_rate_any": _safe_mean(pos_patients["patient_detected_any"].astype(float)) if len(pos_patients) else None,
-        "case_detection_rate_overlap": _safe_mean(pos_patients["patient_detected_overlap"].astype(float)) if len(pos_patients) else None,
-        "patient_macro_neg_fp_rate": _safe_mean(neg_patients["neg_fp_rate"]),
-        "patient_macro_neg_fp_regions_per_slice": _safe_mean(neg_patients["neg_fp_regions_per_slice"]),
-        "patient_macro_neg_fp_mean_pixels": _safe_mean(neg_patients["neg_fp_mean_pixels"]),
-        "slice_micro_dice_on_pos": _safe_mean(pos_slices_all["dice_pos"]),
-        "slice_micro_iou_on_pos": _safe_mean(pos_slices_all["iou_pos"]),
-        "slice_micro_neg_fp_rate": _safe_mean(neg_slices_all["pred_has_nodule"]),
-        "slice_micro_neg_fp_regions_per_slice": _safe_mean(neg_slices_all["fp_regions"]),
+        **overall_summary,
+        "lung_filter": {
+            "domain_filter": args.domain_filter,
+            "lung_min_frac": args.lung_min_frac,
+            "lung_min_pixels": args.lung_min_pixels,
+            "lung_slices": int(len(lung_df)),
+            "non_lung_slices": int(len(non_lung_df)),
+            "lung_patients": int(lung_df["patient_id"].nunique()) if not lung_df.empty else 0,
+            "non_lung_patients": int(non_lung_df["patient_id"].nunique()) if not non_lung_df.empty else 0,
+        },
+        "by_domain": {
+            "lung": lung_summary,
+            "non_lung": non_lung_summary,
+        },
     }
 
     pred_csv = out_dir / f"{args.split}_predictions.csv"
@@ -398,6 +503,15 @@ def run_inference(args: argparse.Namespace) -> int:
     results.to_csv(pred_csv, index=False)
     patient_df.to_csv(pat_csv, index=False)
     sum_json.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+
+    # Always write separate CSV/JSON files for lung vs non-lung so metrics are cleanly isolated.
+    lung_df.to_csv(out_dir / f"{args.split}_lung_predictions.csv", index=False)
+    lung_patient_df.to_csv(out_dir / f"{args.split}_lung_patient_metrics.csv", index=False)
+    (out_dir / f"{args.split}_lung_summary_metrics.json").write_text(json.dumps(lung_summary, indent=2), encoding="utf-8")
+
+    non_lung_df.to_csv(out_dir / f"{args.split}_non_lung_predictions.csv", index=False)
+    non_lung_patient_df.to_csv(out_dir / f"{args.split}_non_lung_patient_metrics.csv", index=False)
+    (out_dir / f"{args.split}_non_lung_summary_metrics.json").write_text(json.dumps(non_lung_summary, indent=2), encoding="utf-8")
 
     if overlay_samples:
         import matplotlib
@@ -462,6 +576,24 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--stride", type=int, default=192)
     ap.add_argument("--threshold", type=float, default=0.5)
     ap.add_argument("--max-slices", type=int, default=None)
+    ap.add_argument(
+        "--domain-filter",
+        choices=("all", "lung", "non_lung"),
+        default="all",
+        help="Run inference on 'all' slices (and split metrics), only 'lung' slices, or only 'non_lung' slices.",
+    )
+    ap.add_argument(
+        "--lung-min-frac",
+        type=float,
+        default=0.05,
+        help="Minimum fraction of body pixels in [-950, -300] HU to classify a slice as lung.",
+    )
+    ap.add_argument(
+        "--lung-min-pixels",
+        type=int,
+        default=500,
+        help="Minimum number of pixels in [-950, -300] HU inside body mask to classify a slice as lung.",
+    )
     ap.add_argument("--save-overlays", type=int, default=5, help="Number of positive/predicted overlay PNGs to save.")
     return ap.parse_args(argv)
 
