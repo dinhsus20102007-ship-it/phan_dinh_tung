@@ -26,25 +26,27 @@ import pandas as pd
 
 ROOT = Path(__file__).resolve().parents[1]
 
-SEG_GDRIVE_URL = "https://drive.google.com/file/d/196mID1SP9VXOjTiSONt3Oh_Ek0Xmg-in/view"
-CLS_GDRIVE_URL = "https://drive.google.com/file/d/1hYrXjUZSZKT-t5ucD89ESvbKHI3_kPzN/view"
+SEG_GDRIVE_ID = "196mID1SP9VXOjTiSONt3Oh_Ek0Xmg-in"
+CLS_GDRIVE_ID = "1hYrXjUZSZKT-t5ucD89ESvbKHI3_kPzN"
+SEG_GDRIVE_URL = f"https://drive.google.com/file/d/{SEG_GDRIVE_ID}/view"
+CLS_GDRIVE_URL = f"https://drive.google.com/file/d/{CLS_GDRIVE_ID}/view"
 
 
 def _resolve(path: Path) -> Path:
     return path.resolve() if path.is_absolute() else (ROOT / path).resolve()
 
 
-def _ensure_checkpoint(path: Path, gdrive_url: str, *, auto_download: bool) -> Path:
+def _ensure_checkpoint(path: Path, gdrive_id: str, *, auto_download: bool) -> Path:
     path = _resolve(path)
     if path.is_file() and path.stat().st_size > 0:
         return path
     if not auto_download:
         raise FileNotFoundError(
-            f"Checkpoint not found: {path}. Pass --auto-download (requires gdown) or download from {gdrive_url}"
+            f"Checkpoint not found: {path}. Pass --auto-download (requires gdown) or download ID {gdrive_id}"
         )
     path.parent.mkdir(parents=True, exist_ok=True)
     subprocess.run(
-        [sys.executable, "-m", "gdown", "--fuzzy", gdrive_url, "-O", str(path)],
+        [sys.executable, "-m", "gdown", gdrive_id, "-O", str(path)],
         check=True,
     )
     if not path.is_file() or path.stat().st_size == 0:
@@ -330,8 +332,8 @@ def run_inference(args: argparse.Namespace) -> int:
     if args.export_compat_dir is not None:
         export_compat(df, manifest_dir, _resolve(args.export_compat_dir))
 
-    seg_ckpt = _ensure_checkpoint(args.seg_ckpt, SEG_GDRIVE_URL, auto_download=args.auto_download)
-    cls_ckpt = _ensure_checkpoint(args.cls_ckpt, CLS_GDRIVE_URL, auto_download=args.auto_download)
+    seg_ckpt = _ensure_checkpoint(args.seg_ckpt, SEG_GDRIVE_ID, auto_download=args.auto_download)
+    cls_ckpt = _ensure_checkpoint(args.cls_ckpt, CLS_GDRIVE_ID, auto_download=args.auto_download)
 
     if args.device == "auto":
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
