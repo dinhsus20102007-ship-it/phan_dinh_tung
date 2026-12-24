@@ -364,7 +364,11 @@ def prepare_and_download_cohort(
         writer.writeheader()
         writer.writerows(meta_rows)
 
-    xml_count = ensure_xml_extracted(raw_xml_dir, xml_zip_path=xml_zip_path, download_if_missing=not skip_download)
+    xml_count = ensure_xml_extracted(
+        raw_xml_dir,
+        xml_zip_path=xml_zip_path,
+        download_if_missing=use_local_only or (not skip_download),
+    )
     already_complete = scan_local_complete_series(raw_dicom_root, expected_by_uid)
     missing_uids = [uid for uid in selected_uids if uid not in already_complete]
 
