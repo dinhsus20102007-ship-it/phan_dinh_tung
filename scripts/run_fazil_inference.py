@@ -60,6 +60,92 @@ def minmax(x: np.ndarray) -> np.ndarray:
     return np.zeros_like(x, dtype=np.float32) if hi - lo < 1e-6 else (x - lo) / (hi - lo + 1e-6)
 
 
+def fazil_segment_lung(ct_hu: np.ndarray) -> tuple[np.ndarray, float, int]:
+    """Apply Fazil Kagdi's exact LIDC-IDRI-Preprocessing `segment_lung()` (scaled safely to any HxW).
+
+    Original training pipeline (`LIDC-IDRI-Preprocessing-master/utils.py`):
+      1. z-score normalize the slice: (img - mean) / std
+      2. replace exact min/max underflow/overflow bins with middle-region mean
+      3. median_filter(size=3)
+      4. 2-cluster KMeans threshold on the center crop
+      5. erosion(4x4) -> dilation(10x10) -> keep interior lung connected components -> dilation(10x10)
+      6. return mask * img (zeroing out everything outside the lungs)
+
+    Computes the lung mask at 512x512 (matching original hardcoded bbox & kernel sizes),
+    then resizes the mask back to the input (H, W) shape if needed.
+    """
+    from scipy.ndimage import median_filter
+    from skimage import measure, morphology
+    from skimage.transform import resize
+
+    ct = np.asarray(ct_hu, dtype=np.float32)
+    orig_h, orig_w = ct.shape
+    if not np.isfinite(ct).any():
+        return np.zeros_like(ct, dtype=np.float32), 0.0, 0
+
+    work = ct if (orig_h, orig_w) == (512, 512) else resize(
+        ct, (512, 512), order=1, preserve_range=True, anti_aliasing=True
+    ).astype(np.float32)
+
+    std = float(np.std(work))
+    if std < 1e-6:
+        return np.zeros_like(ct, dtype=np.float32), 0.0, 0
+
+    img = (work - float(np.mean(work))) / std
+    middle = img[100:400, 100:400]
+    mid_mean = float(np.mean(middle))
+    img_max = float(np.max(img))
+    img_min = float(np.min(img))
+    img[img == img_max] = mid_mean
+    img[img == img_min] = mid_mean
+
+    img = median_filter(img, size=3)
+
+    # Fast exact 1D 2-means equivalent to KMeans(n_clusters=2) on middle crop (no sklearn overhead).
+    flat = middle.ravel()
+    c0, c1 = float(np.percentile(flat, 25)), float(np.percentile(flat, 75))
+    for _ in range(15):
+        mid_t = 0.5 * (c0 + c1)
+        lo_vals = flat[flat <= mid_t]
+        hi_vals = flat[flat > mid_t]
+        if lo_vals.size == 0 or hi_vals.size == 0:
+            break
+        nc0, nc1 = float(lo_vals.mean()), float(hi_vals.mean())
+        if abs(nc0 - c0) < 1e-4 and abs(nc1 - c1) < 1e-4:
+            c0, c1 = nc0, nc1
+            break
+        c0, c1 = nc0, nc1
+    threshold = 0.5 * (c0 + c1)
+
+    thresh_img = (img < threshold).astype(np.float32)
+    eroded = morphology.erosion(thresh_img, np.ones((4, 4), dtype=np.uint8))
+    dilation = morphology.dilation(eroded, np.ones((10, 10), dtype=np.uint8))
+    labels = measure.label(dilation)
+    regions = measure.regionprops(labels)
+
+    mask_512 = np.zeros((512, 512), dtype=np.uint8)
+    for prop in regions:
+        b = prop.bbox
+        if b[2] - b[0] < 475 and b[3] - b[1] < 475 and b[0] > 40 and b[2] < 472:
+            mask_512[labels == prop.label] = 1
+    mask_512 = morphology.dilation(mask_512, np.ones((10, 10), dtype=np.uint8)).astype(np.uint8)
+
+    if (orig_h, orig_w) == (512, 512):
+        out = mask_512.astype(np.float32) * img
+        lung_px = int(mask_512.sum())
+    else:
+        mask_orig = resize(mask_512.astype(np.float32), (orig_h, orig_w), order=0, preserve_range=True) > 0.5
+        ct_std = float(np.std(ct))
+        img_orig = (ct - float(np.mean(ct))) / (ct_std if ct_std > 1e-6 else 1.0)
+        img_orig = median_filter(img_orig, size=3)
+        out = img_orig * mask_orig.astype(np.float32)
+        lung_px = int(mask_orig.sum())
+
+    out[out == -0.0] = 0.0
+    lung_frac = float(lung_px / (orig_h * orig_w)) if orig_h * orig_w > 0 else 0.0
+    return out.astype(np.float32), lung_frac, lung_px
+
+
 def estimate_lung_fraction(ct_hu: np.ndarray) -> tuple[float, int]:
     """Estimate lung parenchyma fraction inside the body mask from a 2D axial CT slice in HU.
 
@@ -418,7 +504,11 @@ def run_inference(args: argparse.Namespace) -> int:
         if args.domain_filter != "all" and domain != args.domain_filter:
             continue
 
-        img01 = minmax(img)
+        if args.preprocess_mode == "fazil_lung_mask":
+            img_proc, _, _ = fazil_segment_lung(img)
+            img01 = minmax(img_proc)
+        else:
+            img01 = minmax(img)
         pred = predict_slice(img01).astype(np.uint8)
 
         patch = make_patch(img01, pred > 0)
@@ -485,6 +575,8 @@ def run_inference(args: argparse.Namespace) -> int:
     summary: dict[str, Any] = {
         **overall_summary,
         "lung_filter": {
+            "preprocess_mode": args.preprocess_mode,
+            "threshold": args.threshold,
             "domain_filter": args.domain_filter,
             "lung_min_frac": args.lung_min_frac,
             "lung_min_pixels": args.lung_min_pixels,
@@ -577,6 +669,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--batch-size", type=int, default=16)
     ap.add_argument("--stride", type=int, default=192)
     ap.add_argument("--threshold", type=float, default=0.5)
+    ap.add_argument(
+        "--preprocess-mode",
+        choices=("fazil_lung_mask", "raw_minmax"),
+        default="fazil_lung_mask",
+        help="Input preprocessing: 'fazil_lung_mask' (matches Fazil training: z-score + lung mask + minmax) or 'raw_minmax'.",
+    )
     ap.add_argument("--max-slices", type=int, default=None)
     ap.add_argument(
         "--domain-filter",
