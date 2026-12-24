@@ -221,22 +221,37 @@ class LIDCSliceDataset(Dataset):
 
 
 class WeightedDiceBCELoss(nn.Module):
-    def __init__(self, pos_weight: float = 4.0, dice_weight: float = 0.6, bce_weight: float = 0.4) -> None:
+    """Batch-level soft Dice + BCE loss (handles empty slices and tiny nodules cleanly)."""
+
+    def __init__(self, pos_weight: float = 1.0, dice_weight: float = 0.5, bce_weight: float = 0.5) -> None:
         super().__init__()
         self.register_buffer("pos_weight", torch.tensor([pos_weight], dtype=torch.float32))
         self.dice_weight = dice_weight
         self.bce_weight = bce_weight
 
-    def forward(self, logits: torch.Tensor, target: torch.Tensor, eps: float = 1e-5) -> torch.Tensor:
+    def forward(self, logits: torch.Tensor, target: torch.Tensor, smooth: float = 1.0) -> torch.Tensor:
         bce = nn.functional.binary_cross_entropy_with_logits(
             logits, target, pos_weight=self.pos_weight.to(logits.device)
         )
         probs = torch.sigmoid(logits)
-        dims = (1, 2, 3)
-        inter = (probs * target).sum(dim=dims)
-        denom = probs.sum(dim=dims) + target.sum(dim=dims)
-        dice_loss = 1.0 - ((2.0 * inter + eps) / (denom + eps)).mean()
+        # Pooled (batch-level) Dice avoids dead gradients on empty negative slices.
+        inter = (probs * target).sum()
+        denom = probs.sum() + target.sum()
+        dice_loss = 1.0 - (2.0 * inter + smooth) / (denom + smooth)
         return self.dice_weight * dice_loss + self.bce_weight * bce
+
+
+def _init_final_bias(model: nn.Module, prior_prob: float = 0.01) -> None:
+    """Initialize final 1-channel conv bias to logit(prior_prob) for rare foreground stability."""
+    import math
+
+    bias_val = math.log(prior_prob / (1.0 - prior_prob))
+    last_conv: nn.Conv2d | None = None
+    for m in model.modules():
+        if isinstance(m, nn.Conv2d) and m.out_channels == 1 and m.bias is not None:
+            last_conv = m
+    if last_conv is not None:
+        nn.init.constant_(last_conv.bias, bias_val)
 
 
 def _select_manifest(manifest_dir: Path, split: str, prefer_lung: bool) -> Path:
@@ -330,7 +345,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--batch-size", type=int, default=16)
     ap.add_argument("--lr", type=float, default=1e-3)
     ap.add_argument("--weight-decay", type=float, default=1e-4)
-    ap.add_argument("--pos-weight", type=float, default=4.0)
+    ap.add_argument("--pos-weight", type=float, default=1.0)
     ap.add_argument("--threshold", type=float, default=0.5)
     ap.add_argument("--num-workers", type=int, default=4)
     ap.add_argument("--seed", type=int, default=42)
@@ -414,6 +429,8 @@ def main(argv: list[str] | None = None) -> int:
         init_path = _resolve(args.init_ckpt)
         model.load_state_dict(torch.load(init_path, map_location=device, weights_only=True))
         print(f"Initialized weights from {init_path}")
+    else:
+        _init_final_bias(model, prior_prob=0.01)
 
     run_config: dict[str, Any] = {
         "architecture": "MONAI_UNet_2D_Fazil",
@@ -457,10 +474,13 @@ def main(argv: list[str] | None = None) -> int:
                 loss = criterion(logits, masks)
             if scaler.is_enabled():
                 scaler.scale(loss).backward()
+                scaler.unscale_(optimizer)
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 12.0)
                 scaler.step(optimizer)
                 scaler.update()
             else:
                 loss.backward()
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 12.0)
                 optimizer.step()
             tr_loss += float(loss.item())
             n_tr += 1
