@@ -22,8 +22,8 @@ from scipy.ndimage import label as nd_label
 
 ROOT = Path(__file__).resolve().parents[1]
 
-DEFAULT_THRESHOLDS = (0.40, 0.45, 0.50, 0.55, 0.60, 0.65, 0.70, 0.75, 0.80, 0.85)
-DEFAULT_MIN_AREAS = (0, 5, 10, 15, 20, 30, 40)
+DEFAULT_THRESHOLDS = (0.50, 0.60, 0.70, 0.75, 0.80, 0.85, 0.90, 0.92, 0.95)
+DEFAULT_MIN_AREAS = (0, 5, 8, 10, 12, 15, 20, 30)
 
 
 def _resolve(path: Path) -> Path:
@@ -140,7 +140,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument(
         "--optimize-for",
         choices=("pixel_f1", "slice_f1"),
-        default="pixel_f1",
+        default="slice_f1",
         help="Primary validation metric used to select the best (threshold, min_area).",
     )
     args = ap.parse_args(argv)
