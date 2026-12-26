@@ -74,6 +74,35 @@ def _save_overlay_png(
     plt.close(fig)
 
 
+def _predict_with_tta(model: torch.nn.Module, imgs: torch.Tensor, tta_mode: str) -> torch.Tensor:
+    """Run 1x (none), 4x (flips), or 8x (D4 flips + rot90) test-time augmentation."""
+    if tta_mode == "none":
+        return torch.sigmoid(model(imgs))
+
+    # 4x: identity, hflip, vflip, hvflip
+    probs = torch.sigmoid(model(imgs))
+    p_h = torch.sigmoid(model(torch.flip(imgs, dims=[3])))
+    probs = probs + torch.flip(p_h, dims=[3])
+    p_v = torch.sigmoid(model(torch.flip(imgs, dims=[2])))
+    probs = probs + torch.flip(p_v, dims=[2])
+    p_hv = torch.sigmoid(model(torch.flip(imgs, dims=[2, 3])))
+    probs = probs + torch.flip(p_hv, dims=[2, 3])
+    if tta_mode == "4x":
+        return probs / 4.0
+
+    # 8x: add 90-degree rotated variants (full D4 dihedral group)
+    imgs_r = torch.rot90(imgs, k=1, dims=[2, 3])
+    pr = torch.sigmoid(model(imgs_r))
+    probs = probs + torch.rot90(pr, k=3, dims=[2, 3])
+    pr_h = torch.sigmoid(model(torch.flip(imgs_r, dims=[3])))
+    probs = probs + torch.rot90(torch.flip(pr_h, dims=[3]), k=3, dims=[2, 3])
+    pr_v = torch.sigmoid(model(torch.flip(imgs_r, dims=[2])))
+    probs = probs + torch.rot90(torch.flip(pr_v, dims=[2]), k=3, dims=[2, 3])
+    pr_hv = torch.sigmoid(model(torch.flip(imgs_r, dims=[2, 3])))
+    probs = probs + torch.rot90(torch.flip(pr_hv, dims=[2, 3]), k=3, dims=[2, 3])
+    return probs / 8.0
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument(
@@ -97,6 +126,12 @@ def main(argv: list[str] | None = None) -> int:
         "--save-prob-npz",
         action="store_true",
         help="Save compact float16 probability maps + GT masks per slice for postprocessing teammates.",
+    )
+    ap.add_argument(
+        "--tta",
+        choices=("none", "4x", "8x"),
+        default="none",
+        help="Test-time augmentation: 'none' (1x), '4x' (flips), or '8x' (full D4 flips + rot90).",
     )
     ap.add_argument("--max-slices", type=int, default=None)
     args = ap.parse_args(argv)
@@ -152,7 +187,7 @@ def main(argv: list[str] | None = None) -> int:
     row_idx = 0
     with torch.inference_mode():
         for imgs, masks, _ in loader:
-            probs = torch.sigmoid(model(imgs.to(device, non_blocking=True))).cpu().numpy()[:, 0]
+            probs = _predict_with_tta(model, imgs.to(device, non_blocking=True), args.tta).cpu().numpy()[:, 0]
             imgs_np = imgs.numpy()[:, 0]
             gt_np = (masks.numpy()[:, 0] > 0.5).astype(np.uint8)
             pred_np = (probs >= threshold).astype(np.uint8)
@@ -237,6 +272,7 @@ def main(argv: list[str] | None = None) -> int:
     summary = {
         "split": args.split,
         "threshold": threshold,
+        "tta": args.tta,
         "total_slices": len(df),
         "slice_level": _stats(sl_tp, sl_fp, sl_fn, sl_tn),
         "slice_confusion": {"TP": sl_tp, "FP": sl_fp, "FN": sl_fn, "TN": sl_tn},
