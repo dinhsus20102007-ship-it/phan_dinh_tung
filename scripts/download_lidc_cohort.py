@@ -112,6 +112,25 @@ def ensure_xml_extracted(raw_xml_dir: Path, xml_zip_path: Path = DEFAULT_XML_ZIP
     return len(list(raw_xml_dir.rglob("*.xml")))
 
 
+SKIP_DIRS = {"venv", ".venv", ".git", ".downloading", "__pycache__"}
+
+
+def _iter_dicom_files(raw_dicom_root: Path) -> list[Path]:
+    """List *.dcm files under raw_dicom_root while skipping virtualenvs and hidden cache dirs."""
+    if not raw_dicom_root.is_dir():
+        return []
+    files: list[Path] = []
+    for path in raw_dicom_root.rglob("*.dcm"):
+        try:
+            rel_parts = path.relative_to(raw_dicom_root).parts[:-1]
+        except ValueError:
+            rel_parts = path.parts[:-1]
+        if any(part in SKIP_DIRS for part in rel_parts):
+            continue
+        files.append(path)
+    return sorted(files)
+
+
 def _read_dcm_quick(path: Path) -> tuple[str, str, str, str] | None:
     try:
         ds = pydicom.dcmread(str(path), stop_before_pixels=True, force=True, specific_tags=HEADER_TAGS)
@@ -125,11 +144,57 @@ def _read_dcm_quick(path: Path) -> tuple[str, str, str, str] | None:
         return None
 
 
+def discover_local_ct_series(raw_dicom_root: Path, ct_df: pd.DataFrame) -> tuple[list[str], pd.DataFrame, dict[str, Any]]:
+    """Scan local DICOM directory and keep only valid LIDC-IDRI lung CT series present on disk."""
+    dcm_files = _iter_dicom_files(raw_dicom_root)
+    if not dcm_files:
+        raise FileNotFoundError(f"No .dcm files found under {raw_dicom_root}")
+
+    valid_ct_uids = set(ct_df["Series Instance UID"].astype(str).str.strip())
+    by_series: dict[str, list[tuple[str, str, str]]] = defaultdict(list)
+    skipped_non_ct: set[str] = set()
+    skipped_not_in_digest: set[str] = set()
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        for res in pool.map(_read_dcm_quick, dcm_files):
+            if res is None:
+                continue
+            series_uid, sop_uid, patient_id, modality = res
+            if not series_uid:
+                continue
+            if modality != "CT":
+                skipped_non_ct.add(series_uid)
+                continue
+            if series_uid not in valid_ct_uids:
+                skipped_not_in_digest.add(series_uid)
+                continue
+            if sop_uid:
+                by_series[series_uid].append((sop_uid, patient_id, modality))
+
+    if not by_series:
+        raise ValueError(
+            f"Found {len(dcm_files)} .dcm files under {raw_dicom_root}, but 0 matched LIDC-IDRI CT series "
+            f"(non_ct={len(skipped_non_ct)}, not_in_digest={len(skipped_not_in_digest)})"
+        )
+
+    matched_uids = sorted(by_series.keys())
+    sel_df = ct_df[ct_df["Series Instance UID"].astype(str).isin(matched_uids)].sort_values(
+        ["Patient ID", "Series Instance UID"]
+    )
+    selected_patients = sorted(sel_df["Patient ID"].astype(str).unique().tolist())
+    filter_report = {
+        "scanned_dcm_files": len(dcm_files),
+        "matched_ct_series": len(matched_uids),
+        "matched_ct_patients": len(selected_patients),
+        "skipped_non_ct_series": sorted(skipped_non_ct),
+        "skipped_not_in_lidc_ct_digest_series": sorted(skipped_not_in_digest),
+    }
+    return selected_patients, sel_df, filter_report
+
+
 def scan_local_complete_series(raw_dicom_root: Path, expected_by_uid: dict[str, dict[str, Any]]) -> set[str]:
     """Return Series UIDs in `expected_by_uid` that are already complete and valid under `raw_dicom_root`."""
-    if not raw_dicom_root.is_dir():
-        return set()
-    dcm_files = list(raw_dicom_root.rglob("*.dcm"))
+    dcm_files = _iter_dicom_files(raw_dicom_root)
     if not dcm_files:
         return set()
 
@@ -241,6 +306,7 @@ def prepare_and_download_cohort(
     n_patients: int | None = 100,
     seed: int = 42,
     skip_download: bool = False,
+    use_local_only: bool = False,
     backend: str = "rest",
     nbia_cli: Path | None = None,
     download_workers: int = 4,
@@ -253,10 +319,15 @@ def prepare_and_download_cohort(
     df = pd.read_excel(digest_path, sheet_name="Metadata")
     ct = df[df["Modality"] == "CT"].copy()
     total_ct_patients = int(ct["Patient ID"].nunique())
-    target_n = total_ct_patients if n_patients is None else int(n_patients)
 
-    selected_patients = select_ct_patients(ct, target_n, seed=seed)
-    sel_df = ct[ct["Patient ID"].isin(selected_patients)].sort_values(["Patient ID", "Series Instance UID"])
+    local_filter_report: dict[str, Any] | None = None
+    if use_local_only:
+        skip_download = True
+        selected_patients, sel_df, local_filter_report = discover_local_ct_series(raw_dicom_root, ct)
+    else:
+        target_n = total_ct_patients if n_patients is None else int(n_patients)
+        selected_patients = select_ct_patients(ct, target_n, seed=seed)
+        sel_df = ct[ct["Patient ID"].isin(selected_patients)].sort_values(["Patient ID", "Series Instance UID"])
 
     missing_in_master = set(sel_df["Series Instance UID"]) - set(full_uids)
     if missing_in_master:
@@ -293,7 +364,11 @@ def prepare_and_download_cohort(
         writer.writeheader()
         writer.writerows(meta_rows)
 
-    xml_count = ensure_xml_extracted(raw_xml_dir, xml_zip_path=xml_zip_path, download_if_missing=not skip_download)
+    xml_count = ensure_xml_extracted(
+        raw_xml_dir,
+        xml_zip_path=xml_zip_path,
+        download_if_missing=use_local_only or (not skip_download),
+    )
     already_complete = scan_local_complete_series(raw_dicom_root, expected_by_uid)
     missing_uids = [uid for uid in selected_uids if uid not in already_complete]
 
@@ -346,6 +421,8 @@ def prepare_and_download_cohort(
         "downloaded_now_series": len(downloaded_now),
         "failed_download_series": len(failures),
         "skip_download": bool(skip_download),
+        "use_local_only": bool(use_local_only),
+        "local_filter_report": local_filter_report,
         "tcia_manifest": str(manifest_out),
         "series_metadata_csv": str(metadata_out),
         "failures": failures,
@@ -370,6 +447,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--all-patients", action="store_true", help="Select all 1,010 CT patients in LIDC-IDRI.")
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--skip-download", action="store_true", help="Select cohort and check disk without network download.")
+    ap.add_argument("--use-local-only", action="store_true", help="Discover and filter only valid LIDC-IDRI lung CT series already present in --raw-dicom (implies --skip-download).")
     ap.add_argument("--backend", choices=("rest", "nbia-cli"), default="rest")
     ap.add_argument("--nbia-cli", type=Path, default=None)
     ap.add_argument("--download-workers", type=int, default=4)
@@ -385,6 +463,7 @@ def main(argv: list[str] | None = None) -> int:
         n_patients=None if args.all_patients else args.n_patients,
         seed=args.seed,
         skip_download=args.skip_download,
+        use_local_only=args.use_local_only,
         backend=args.backend,
         nbia_cli=args.nbia_cli,
         download_workers=args.download_workers,

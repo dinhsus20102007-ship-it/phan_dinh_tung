@@ -1,0 +1,53 @@
+# 2D slice training input contract for nnU-Net 2D / U-Net trained via PyTorch Lightning.
+# Native-spacing 3D NIfTI volumes remain untouched in data/processed/lidc_full/export/.
+_target_: src.data.lidc_datamodule.LIDCDataModule
+train_manifest: ${paths.root_dir}/data/processed/lidc_full/export_preprocessed_2d/manifests/train.csv
+val_manifest: ${paths.root_dir}/data/processed/lidc_full/export_preprocessed_2d/manifests/validation.csv
+test_manifest: ${paths.root_dir}/data/processed/lidc_full/export_preprocessed_2d/manifests/test.csv
+normalization_stats: ${paths.root_dir}/data/processed/lidc_full/export_preprocessed_2d/normalization_stats.json
+
+spatial_dims: 2
+sample_layout: CHW
+batch_layout: BCHW
+in_channels: 1
+
+batch_size: 16
+patch_size: [256, 256]
+patch_sampling: foreground_oversampling_67_33
+foreground_prob: 0.67
+# Switch eval_mode to "full_slice" (batch_size=1) to evaluate on full 2D slices without cropping.
+eval_mode: patch
+num_workers: 2
+pin_memory: true
+
+ct_dtype: float32
+mask_dtype: uint8
+mask_interpolation: nearest
+
+augment_train: true
+augmentation:
+  p_flip: 0.5
+  p_rot90: 0.5
+  p_affine: 0.3
+  max_angle_deg: 15.0
+  scale_range: [0.9, 1.1]
+  p_noise: 0.15
+  noise_std: 0.05
+  p_intensity: 0.2
+  contrast_range: [0.9, 1.1]
+  brightness_std: 0.05
+
+geometry:
+  volume_policy: resampled_isotropic
+  target_spacing_mm: [1.0, 1.0, 1.0]
+  resampling_owner: offline_simpleitk
+  ct_interpolation: linear
+
+training_export:
+  format: NPZ
+  extension: .npz
+  dimensions: 2
+
+pacs_export:
+  segmentation: DICOM_SEG
+  report: DICOM_SR

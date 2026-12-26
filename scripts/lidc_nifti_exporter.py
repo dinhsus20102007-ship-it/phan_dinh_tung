@@ -18,6 +18,14 @@ import SimpleITK as sitk
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
+
+
+def _rel_or_abs(path: Path) -> str:
+    resolved = path.resolve()
+    try:
+        return str(resolved.relative_to(ROOT)).replace("\\", "/")
+    except ValueError:
+        return str(resolved).replace("\\", "/")
 from build_lidc_input_manifest import (  # noqa: E402
     QC_VERSION_TAG,
     exact_uid_map,
@@ -151,7 +159,8 @@ def _read_padding_artifact(path: Path, uid: str, sop_uid: str, shape: tuple[int,
 
 
 def _load_volume(case: dict[str, str], qc_root: Path) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, dict[str, Any]]:
-    dicom_dir = ROOT / Path(case["dicom_dir"])
+    raw_dicom_dir = Path(case["dicom_dir"])
+    dicom_dir = raw_dicom_dir if raw_dicom_dir.is_absolute() else (ROOT / raw_dicom_dir)
     if not dicom_dir.is_dir():
         raise FileNotFoundError(f"DICOM directory missing: {dicom_dir}")
     paths = sorted(dicom_dir.glob("*.dcm"))
@@ -326,7 +335,7 @@ def _export_one(case: dict[str, str], qc_root: Path, output_root: Path) -> dict[
                     "mask_nonempty": True, "all_slice_padding_and_hu_verified": True,
                     "native_spacing_direction_origin_preserved": True, "resampled": False,
                     "crop_or_pad": False, "raw_dicom_modified": False},
-        "files": {key: str(path.relative_to(ROOT)).replace("\\", "/") for key, path in outputs.items()},
+        "files": {key: _rel_or_abs(path) for key, path in outputs.items()},
     }
     (case_dir / "validation.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
     return report
@@ -390,8 +399,8 @@ def _phase_probe(rows: list[dict[str, str]], eligible: list[dict[str, str]], man
     if output_root.exists():
         raise FileExistsError(f"refusing to overwrite export staging output: {output_root}")
     output_root.mkdir(parents=True, exist_ok=False)
-    identity = {"manifest": str(manifest.relative_to(ROOT)).replace("\\", "/"), "cohort_uid_sha256": rows[0]["cohort_uid_sha256"],
-                "cohort_count": len(rows), "qc_root": str(qc_root.relative_to(ROOT)).replace("\\", "/"), "phase": "probe"}
+    identity = {"manifest": _rel_or_abs(manifest), "cohort_uid_sha256": rows[0]["cohort_uid_sha256"],
+                "cohort_count": len(rows), "qc_root": _rel_or_abs(qc_root), "phase": "probe"}
     (output_root / "export_run.json").write_text(json.dumps(identity, indent=2), encoding="utf-8")
     reports = []
     for case in _probe_candidates(eligible, probe_limit, preferred_uids):
@@ -404,7 +413,7 @@ def _phase_probe(rows: list[dict[str, str]], eligible: list[dict[str, str]], man
             report["overlay"] = str(overlay_rel).replace("\\", "/")
             report["overlay_slices"] = z
             (case_dir / "validation.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
-            reports.append({"patient_id": case["patient_id"], "series_uid": case["series_uid"], "status": "PASS", "mask_voxels": report["mask_voxels"], "overlay": report["overlay"], "case": str(case_dir.relative_to(ROOT)).replace("\\", "/")})
+            reports.append({"patient_id": case["patient_id"], "series_uid": case["series_uid"], "status": "PASS", "mask_voxels": report["mask_voxels"], "overlay": report["overlay"], "case": _rel_or_abs(case_dir)})
         except Exception as exc:
             reports.append({"patient_id": case["patient_id"], "series_uid": case["series_uid"], "status": "FAIL", "reason": f"{type(exc).__name__}:{exc}"})
             (output_root / "probe_report.json").write_text(json.dumps({"status": "FAIL", "probes": reports}, indent=2), encoding="utf-8")
@@ -429,7 +438,7 @@ def _phase_full(rows: list[dict[str, str]], eligible: list[dict[str, str]], mani
         raise FileNotFoundError("full export requires the successful probe phase in the same staging root")
     run = json.loads(run_path.read_text(encoding="utf-8"))
     probe = json.loads(probe_path.read_text(encoding="utf-8"))
-    if run.get("cohort_uid_sha256") != rows[0]["cohort_uid_sha256"] or run.get("manifest") != str(manifest.relative_to(ROOT)).replace("\\", "/"):
+    if run.get("cohort_uid_sha256") != rows[0]["cohort_uid_sha256"] or run.get("manifest") != _rel_or_abs(manifest):
         raise ValueError("probe/full input manifest provenance mismatch")
     if probe.get("status") != "PASS":
         raise RuntimeError("full export blocked because the probe did not pass")
@@ -512,10 +521,10 @@ def _phase_full(rows: list[dict[str, str]], eligible: list[dict[str, str]], mani
         "qc_status_counts": qc_counts, "split_manifests": counts,
         "patient_split_leakage": False, "test_manifest_created": "test" in manifests,
         "test_dataloader_supported": False,
-        "manifest_input": str(manifest.relative_to(ROOT)).replace("\\", "/"),
-        "qc_root": str(qc_root.relative_to(ROOT)).replace("\\", "/"),
-        "manifest_paths": {k: str((manifest_dir / f"{k}.csv").relative_to(ROOT)).replace("\\", "/") for k in manifests},
-        "excluded_path": str((output_root / "exclusions.csv").relative_to(ROOT)).replace("\\", "/"),
+        "manifest_input": _rel_or_abs(manifest),
+        "qc_root": _rel_or_abs(qc_root),
+        "manifest_paths": {k: _rel_or_abs(manifest_dir / f"{k}.csv") for k in manifests},
+        "excluded_path": _rel_or_abs(output_root / "exclusions.csv"),
         "config_updated": False,
     }
     (output_root / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
