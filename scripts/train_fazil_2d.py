@@ -18,17 +18,22 @@ import argparse
 import csv
 import json
 import random
+import sys
 import time
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import pandas as pd
+from scipy.ndimage import gaussian_filter
 import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader, Dataset
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+from src.data.components.lidc_dataset import apply_2d_train_augmentations  # noqa: E402
 
 
 def _resolve(path: Path) -> Path:
@@ -138,24 +143,160 @@ def _random_crop_or_pad_2d(
     return image[y1 : y1 + patch_size, x1 : x1 + patch_size], mask[y1 : y1 + patch_size, x1 : x1 + patch_size]
 
 
-def _augment_2d(image: np.ndarray, mask: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    if random.random() < 0.5:
-        image = np.flip(image, axis=1)
-        mask = np.flip(mask, axis=1)
-    if random.random() < 0.5:
-        image = np.flip(image, axis=0)
-        mask = np.flip(mask, axis=0)
-    k = random.randint(0, 3)
+def _augment_2d(image: np.ndarray, mask: np.ndarray, rng: np.random.Generator) -> tuple[np.ndarray, np.ndarray]:
+    """Full 2D augmentation: repo affine/flip/rot90/noise/intensity + CT gamma + blur/sharpen."""
+    img_aug, mask_aug = apply_2d_train_augmentations(
+        image,
+        (mask > 0).astype(np.uint8),
+        rng,
+        cfg={
+            "p_flip": 0.5,
+            "p_rot90": 0.5,
+            "p_affine": 0.4,
+            "max_angle_deg": 15.0,
+            "scale_range": (0.88, 1.12),
+            "p_noise": 0.2,
+            "noise_std": 0.025,
+            "p_intensity": 0.25,
+            "contrast_range": (0.88, 1.12),
+            "brightness_std": 0.04,
+        },
+    )
+    img_aug = np.clip(img_aug, 0.0, 1.0)
+
+    # Random gamma (simulates contrast/window perception shifts on GGO & solid nodules)
+    if rng.random() < 0.25:
+        gamma = float(rng.uniform(0.8, 1.25))
+        img_aug = np.power(np.clip(img_aug, 1e-6, 1.0), gamma).astype(np.float32)
+
+    # Random slight Gaussian blur OR mild unsharp mask (simulates multi-vendor CT reconstruction kernels)
+    kernel_roll = rng.random()
+    if kernel_roll < 0.15:
+        sigma = float(rng.uniform(0.4, 0.9))
+        img_aug = gaussian_filter(img_aug, sigma=sigma).astype(np.float32)
+    elif kernel_roll < 0.25:
+        blurred = gaussian_filter(img_aug, sigma=0.8)
+        amount = float(rng.uniform(0.3, 0.8))
+        img_aug = np.clip(img_aug + amount * (img_aug - blurred), 0.0, 1.0).astype(np.float32)
+
+    return np.ascontiguousarray(img_aug, dtype=np.float32), np.ascontiguousarray((mask_aug > 0).astype(np.float32))
+
+
+def _build_nodule_pool(
+    train_df: pd.DataFrame,
+    manifest_dir: Path,
+    *,
+    max_nodules: int = 400,
+    pad: int = 4,
+    seed: int = 42,
+    preprocess_mode: str = "hu_window",
+    hu_min: float = -1000.0,
+    hu_max: float = 400.0,
+) -> list[tuple[np.ndarray, np.ndarray]]:
+    """Build a pool of real nodule crops (strictly from TRAIN positives) for copy-paste aug."""
+    if "has_foreground" not in train_df.columns:
+        return []
+    pos_df = train_df[train_df["has_foreground"].astype(int) > 0]
+    if pos_df.empty:
+        return []
+    if len(pos_df) > max_nodules:
+        pos_df = pos_df.sample(n=max_nodules, random_state=seed)
+
+    pool: list[tuple[np.ndarray, np.ndarray]] = []
+    for _, row in pos_df.iterrows():
+        img_path = Path(str(row["image"]))
+        if not img_path.is_absolute():
+            img_path = (manifest_dir / img_path).resolve()
+        try:
+            if img_path.suffix == ".npz":
+                with np.load(img_path, allow_pickle=False) as z:
+                    ct = np.asarray(z["image"], dtype=np.float32)
+                    mask = (np.asarray(z["mask"], dtype=np.uint8) > 0)
+            else:
+                ct = np.load(img_path, allow_pickle=False).astype(np.float32, copy=False)
+                mask_path = Path(str(row["mask"]))
+                if not mask_path.is_absolute():
+                    mask_path = (manifest_dir / mask_path).resolve()
+                mask = (np.load(mask_path, allow_pickle=False) > 0)
+        except Exception:
+            continue
+
+        ys, xs = np.where(mask)
+        if ys.size < 6 or ys.size > 1200:
+            continue
+        img01 = preprocess_slice(ct, mode=preprocess_mode, hu_min=hu_min, hu_max=hu_max)
+        y1 = max(0, int(ys.min()) - pad)
+        y2 = min(img01.shape[0], int(ys.max()) + pad + 1)
+        x1 = max(0, int(xs.min()) - pad)
+        x2 = min(img01.shape[1], int(xs.max()) + pad + 1)
+        crop_img = img01[y1:y2, x1:x2].copy()
+        crop_mask = mask[y1:y2, x1:x2].astype(np.uint8).copy()
+        if crop_img.shape[0] >= 5 and crop_img.shape[1] >= 5:
+            pool.append((crop_img, crop_mask))
+    print(f"[copy-paste] built nodule pool of {len(pool)} crops strictly from train positives")
+    return pool
+
+
+def _copy_paste_nodule_into_lung(
+    image: np.ndarray,
+    mask: np.ndarray,
+    pool: list[tuple[np.ndarray, np.ndarray]],
+    rng: np.random.Generator,
+) -> tuple[np.ndarray, np.ndarray, bool]:
+    """Paste a real train nodule crop inside the lung parenchyma of a clean train slice.
+
+    Uses soft Gaussian feathering around the mask boundary to prevent hard artificial seams.
+    Returns `(image, mask, pasted)`.
+    """
+    if not pool:
+        return image, mask, False
+
+    crop_img, crop_mask = pool[int(rng.integers(0, len(pool)))]
+    # Random flip/rot90 on the pasted nodule crop for extra diversity
+    if rng.random() < 0.5:
+        crop_img = np.flip(crop_img, axis=1)
+        crop_mask = np.flip(crop_mask, axis=1)
+    if rng.random() < 0.5:
+        crop_img = np.flip(crop_img, axis=0)
+        crop_mask = np.flip(crop_mask, axis=0)
+    k = int(rng.integers(0, 4))
     if k > 0:
-        image = np.rot90(image, k)
-        mask = np.rot90(mask, k)
-    if random.random() < 0.3:
-        scale = random.uniform(0.9, 1.1)
-        shift = random.uniform(-0.05, 0.05)
-        image = np.clip(image * scale + shift, 0.0, 1.0)
-    if random.random() < 0.15:
-        image = np.clip(image + np.random.normal(0.0, 0.02, size=image.shape).astype(np.float32), 0.0, 1.0)
-    return np.ascontiguousarray(image, dtype=np.float32), np.ascontiguousarray(mask, dtype=np.float32)
+        crop_img = np.rot90(crop_img, k)
+        crop_mask = np.rot90(crop_mask, k)
+
+    ch, cw = crop_img.shape
+    h, w = image.shape
+    if ch >= h - 4 or cw >= w - 4:
+        return image, mask, False
+
+    # Candidate centers inside lung parenchyma (for hu_window [-1000, 400], lung is roughly [0.03, 0.50])
+    lung_candidates = (image >= 0.03) & (image <= 0.50)
+    ys, xs = np.where(lung_candidates)
+    if ys.size < 50:
+        return image, mask, False
+
+    valid = (ys >= ch // 2) & (ys < h - ch + ch // 2) & (xs >= cw // 2) & (xs < w - cw + cw // 2)
+    ys, xs = ys[valid], xs[valid]
+    if ys.size == 0:
+        return image, mask, False
+
+    pick = int(rng.integers(0, ys.size))
+    cy, cx = int(ys[pick]), int(xs[pick])
+    y1, x1 = cy - ch // 2, cx - cw // 2
+    y2, x2 = y1 + ch, x1 + cw
+
+    # Feather alpha mask smoothly so pasted nodule blends naturally into surrounding lung tissue.
+    alpha = gaussian_filter(crop_mask.astype(np.float32), sigma=1.2)
+    max_a = float(alpha.max())
+    if max_a < 1e-4:
+        return image, mask, False
+    alpha = np.clip(alpha / max_a, 0.0, 1.0)
+
+    out_img = image.copy()
+    out_mask = mask.copy()
+    out_img[y1:y2, x1:x2] = alpha * crop_img + (1.0 - alpha) * out_img[y1:y2, x1:x2]
+    out_mask[y1:y2, x1:x2] = np.maximum(out_mask[y1:y2, x1:x2], crop_mask.astype(np.float32))
+    return out_img.astype(np.float32), out_mask.astype(np.float32), True
 
 
 class LIDCSliceDataset(Dataset):
@@ -171,6 +312,8 @@ class LIDCSliceDataset(Dataset):
         augment: bool = False,
         train_crop: bool = False,
         fg_prob: float = 0.67,
+        nodule_pool: list[tuple[np.ndarray, np.ndarray]] | None = None,
+        copy_paste_prob: float = 0.0,
     ) -> None:
         self.df = df.reset_index(drop=True)
         self.manifest_dir = manifest_dir
@@ -181,6 +324,8 @@ class LIDCSliceDataset(Dataset):
         self.augment = augment
         self.train_crop = train_crop
         self.fg_prob = fg_prob
+        self.nodule_pool = nodule_pool
+        self.copy_paste_prob = copy_paste_prob
 
     def __len__(self) -> int:
         return len(self.df)
@@ -211,7 +356,17 @@ class LIDCSliceDataset(Dataset):
             img, mask = _crop_or_pad_2d(img, mask, self.patch_size, center_on_mask=has_fg > 0)
 
         if self.augment:
-            img, mask = _augment_2d(img, mask)
+            rng = np.random.default_rng()
+            if (
+                has_fg == 0
+                and self.nodule_pool
+                and self.copy_paste_prob > 0
+                and rng.random() < self.copy_paste_prob
+            ):
+                img, mask, pasted = _copy_paste_nodule_into_lung(img, mask, self.nodule_pool, rng)
+                if pasted:
+                    has_fg = 1
+            img, mask = _augment_2d(img, mask, rng)
 
         return (
             torch.from_numpy(img[None]).float(),
@@ -333,17 +488,18 @@ def evaluate(
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--input-2d-root", type=Path, default=ROOT / "data/processed/lidc_full/export_preprocessed_2d")
-    ap.add_argument("--output-dir", type=Path, default=ROOT / "outputs/fazil_unet_2d_opt")
+    ap.add_argument("--output-dir", type=Path, default=ROOT / "outputs/fazil_unet_2d_v3")
     ap.add_argument("--prefer-lung-manifest", action="store_true", default=True)
     ap.add_argument("--no-prefer-lung-manifest", action="store_false", dest="prefer_lung_manifest")
     ap.add_argument("--preprocess-mode", choices=("hu_window", "fazil_lung_mask", "raw_minmax"), default="hu_window")
     ap.add_argument("--hu-min", type=float, default=-1000.0)
     ap.add_argument("--hu-max", type=float, default=400.0)
     ap.add_argument("--patch-size", type=int, default=256)
-    ap.add_argument("--train-neg-pos-ratio", type=float, default=3.0)
+    ap.add_argument("--train-neg-pos-ratio", type=float, default=2.0)
+    ap.add_argument("--copy-paste-prob", type=float, default=0.25, help="Probability of pasting a real train nodule into a clean train lung slice (0 disables).")
     ap.add_argument("--epochs", type=int, default=100)
-    ap.add_argument("--early-stop-patience", type=int, default=20, help="Stop if val_pos_dice does not improve for N epochs (0 disables).")
-    ap.add_argument("--batch-size", type=int, default=16)
+    ap.add_argument("--early-stop-patience", type=int, default=0, help="Stop if val_pos_dice does not improve for N epochs (0 disables so Cosine LR settles cleanly).")
+    ap.add_argument("--batch-size", type=int, default=32)
     ap.add_argument("--lr", type=float, default=3e-4)
     ap.add_argument("--weight-decay", type=float, default=1e-4)
     ap.add_argument("--pos-weight", type=float, default=1.0)
@@ -378,10 +534,24 @@ def main(argv: list[str] | None = None) -> int:
 
     print(f"Manifests: train={train_csv.name} ({len(train_df)}) | val={val_csv.name} ({len(val_df)}) | test={test_csv.name} ({len(test_df)})")
 
+    nodule_pool = (
+        _build_nodule_pool(
+            train_df,
+            manifest_dir,
+            seed=args.seed,
+            preprocess_mode=args.preprocess_mode,
+            hu_min=args.hu_min,
+            hu_max=args.hu_max,
+        )
+        if args.copy_paste_prob > 0
+        else []
+    )
+
     train_ds = LIDCSliceDataset(
         train_df, manifest_dir,
         patch_size=args.patch_size, preprocess_mode=args.preprocess_mode,
         hu_min=args.hu_min, hu_max=args.hu_max, augment=True, train_crop=True,
+        nodule_pool=nodule_pool, copy_paste_prob=args.copy_paste_prob,
     )
     val_ds = LIDCSliceDataset(
         val_df, manifest_dir,
@@ -443,6 +613,10 @@ def main(argv: list[str] | None = None) -> int:
         "hu_window": [args.hu_min, args.hu_max],
         "patch_size": args.patch_size,
         "train_neg_pos_ratio": args.train_neg_pos_ratio,
+        "copy_paste_prob": args.copy_paste_prob,
+        "batch_size": args.batch_size,
+        "epochs": args.epochs,
+        "early_stop_patience": args.early_stop_patience,
         "pos_weight": args.pos_weight,
         "threshold": args.threshold,
         "train_manifest": str(train_csv),
