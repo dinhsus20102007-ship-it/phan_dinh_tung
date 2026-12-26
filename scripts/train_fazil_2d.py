@@ -333,17 +333,18 @@ def evaluate(
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--input-2d-root", type=Path, default=ROOT / "data/processed/lidc_full/export_preprocessed_2d")
-    ap.add_argument("--output-dir", type=Path, default=ROOT / "outputs/fazil_unet_2d")
+    ap.add_argument("--output-dir", type=Path, default=ROOT / "outputs/fazil_unet_2d_opt")
     ap.add_argument("--prefer-lung-manifest", action="store_true", default=True)
     ap.add_argument("--no-prefer-lung-manifest", action="store_false", dest="prefer_lung_manifest")
     ap.add_argument("--preprocess-mode", choices=("hu_window", "fazil_lung_mask", "raw_minmax"), default="hu_window")
     ap.add_argument("--hu-min", type=float, default=-1000.0)
     ap.add_argument("--hu-max", type=float, default=400.0)
     ap.add_argument("--patch-size", type=int, default=256)
-    ap.add_argument("--train-neg-pos-ratio", type=float, default=1.0)
-    ap.add_argument("--epochs", type=int, default=50)
+    ap.add_argument("--train-neg-pos-ratio", type=float, default=3.0)
+    ap.add_argument("--epochs", type=int, default=100)
+    ap.add_argument("--early-stop-patience", type=int, default=20, help="Stop if val_pos_dice does not improve for N epochs (0 disables).")
     ap.add_argument("--batch-size", type=int, default=16)
-    ap.add_argument("--lr", type=float, default=1e-3)
+    ap.add_argument("--lr", type=float, default=3e-4)
     ap.add_argument("--weight-decay", type=float, default=1e-4)
     ap.add_argument("--pos-weight", type=float, default=1.0)
     ap.add_argument("--threshold", type=float, default=0.5)
@@ -413,6 +414,7 @@ def main(argv: list[str] | None = None) -> int:
 
     start_epoch = 1
     best_dice = -1.0
+    epochs_no_improve = 0
     last_ckpt_path = out_dir / "last_checkpoint.pt"
     best_model_path = out_dir / "best_model.pth"
     log_csv_path = out_dir / "metrics_log.csv"
@@ -507,8 +509,11 @@ def main(argv: list[str] | None = None) -> int:
 
         if val_metrics["pos_dice"] > best_dice:
             best_dice = val_metrics["pos_dice"]
+            epochs_no_improve = 0
             torch.save(model.state_dict(), best_model_path)
             print(f"  -> New best val_dice={best_dice:.4f} saved to {best_model_path}")
+        else:
+            epochs_no_improve += 1
 
         torch.save({
             "epoch": epoch,
@@ -517,6 +522,13 @@ def main(argv: list[str] | None = None) -> int:
             "scheduler": scheduler.state_dict(),
             "best_dice": best_dice,
         }, last_ckpt_path)
+
+        if args.early_stop_patience > 0 and epochs_no_improve >= args.early_stop_patience:
+            print(
+                f"Early stopping triggered at epoch {epoch} "
+                f"(no val_dice improvement for {args.early_stop_patience} epochs; best={best_dice:.4f})."
+            )
+            break
 
     if best_model_path.is_file():
         model.load_state_dict(torch.load(best_model_path, map_location=device, weights_only=True))
