@@ -140,38 +140,18 @@ def _group_contiguous_runs(
     return runs
 
 
-def evaluate_3d(
+def _precompute_runs(
     items: list[tuple[str, int, np.ndarray, np.ndarray, np.ndarray]],
     runs: list[list[int]],
-    omitted_clean: int,
     *,
     w_opt: float,
     threshold: float,
-    min_z_slices: int,
-    min_vol: int,
-) -> dict[str, Any]:
-    pix_tp = pix_fp = pix_fn = pix_tn = 0
-    sl_tp = sl_fp = sl_fn = 0
-    sl_tn = omitted_clean
+) -> list[tuple[int, np.ndarray, np.ndarray, np.ndarray | None, np.ndarray, np.ndarray]]:
+    """Run 3D connected-component labeling ONCE per `(w_opt, threshold)` and reuse across `(min_z, min_vol)`."""
     w_e80 = 1.0 - w_opt
-    patch_pixels = int(items[0][4].size)
-
+    cached: list[tuple[int, np.ndarray, np.ndarray, np.ndarray | None, np.ndarray, np.ndarray]] = []
     for run_idxs in runs:
         d = len(run_idxs)
-        if d == 1 and min_z_slices > 1:
-            # Isolated single slice cannot form a multi-slice 3D component.
-            gt = items[run_idxs[0]][4]
-            g_px = int(gt.sum())
-            if g_px > 0:
-                sl_fn += 1
-                pix_fn += g_px
-                pix_tn += patch_pixels - g_px
-            else:
-                sl_tn += 1
-                pix_tn += patch_pixels
-            continue
-
-        # Build binary 3D prediction volume for this contiguous Z run.
         if w_opt >= 1.0:
             probs_3d = np.stack([items[i][2] for i in run_idxs], axis=0)
         elif w_opt <= 0.0:
@@ -182,48 +162,63 @@ def evaluate_3d(
         gt_3d = np.stack([items[i][4] for i in run_idxs], axis=0)
         pred_3d = (probs_3d >= threshold).astype(np.uint8)
 
-        if pred_3d.any() and (min_z_slices > 1 or min_vol > 0):
+        if pred_3d.any():
             labeled, n_comp = nd_label(pred_3d, structure=STRUCT_3D)
-            if n_comp > 0:
-                vols = np.bincount(labeled.ravel())
-                if min_z_slices <= 1:
-                    keep = vols >= min_vol
-                    keep[0] = False
-                else:
-                    min_z = np.full(n_comp + 1, d + 1, dtype=np.int32)
-                    max_z = np.full(n_comp + 1, -1, dtype=np.int32)
-                    for z in range(d):
-                        u = np.unique(labeled[z])
-                        if u.size == 1 and u[0] == 0:
-                            continue
-                        nz = u[u != 0]
-                        min_z[nz] = np.minimum(min_z[nz], z)
-                        max_z[nz] = np.maximum(max_z[nz], z)
-                    z_span = max_z - min_z + 1
-                    keep = (vols >= min_vol) & (z_span >= min_z_slices)
-                    keep[0] = False
-                pred_3d = keep[labeled].astype(np.uint8)
+            vols = np.bincount(labeled.ravel())
+            min_z = np.full(n_comp + 1, d + 1, dtype=np.int32)
+            max_z = np.full(n_comp + 1, -1, dtype=np.int32)
+            for z in range(d):
+                u = np.unique(labeled[z])
+                nz = u[u != 0]
+                if nz.size > 0:
+                    min_z[nz] = np.minimum(min_z[nz], z)
+                    max_z[nz] = np.maximum(max_z[nz], z)
+            z_span = max_z - min_z + 1
+            cached.append((d, gt_3d, pred_3d, labeled, vols, z_span))
+        else:
+            empty = np.zeros(1, dtype=np.int32)
+            cached.append((d, gt_3d, pred_3d, None, empty, empty))
+    return cached
 
-        inter_3d = pred_3d & gt_3d
-        for z in range(d):
-            inter = int(inter_3d[z].sum())
-            p_px = int(pred_3d[z].sum())
-            g_px = int(gt_3d[z].sum())
-            pix_tp += inter
-            pix_fp += p_px - inter
-            pix_fn += g_px - inter
-            pix_tn += patch_pixels - (p_px + g_px - inter)
 
-            g_pos = g_px > 0
-            p_pos = p_px > 0
-            if g_pos and p_pos:
-                sl_tp += 1
-            elif not g_pos and p_pos:
-                sl_fp += 1
-            elif g_pos and not p_pos:
-                sl_fn += 1
-            else:
-                sl_tn += 1
+def _score_cached_runs(
+    cached: list[tuple[int, np.ndarray, np.ndarray, np.ndarray | None, np.ndarray, np.ndarray]],
+    omitted_clean: int,
+    patch_pixels: int,
+    *,
+    w_opt: float,
+    threshold: float,
+    min_z_slices: int,
+    min_vol: int,
+) -> dict[str, Any]:
+    pix_tp = pix_fp = pix_fn = pix_tn = 0
+    sl_tp = sl_fp = sl_fn = 0
+    sl_tn = omitted_clean
+
+    for d, gt_3d, pred_3d, labeled, vols, z_span in cached:
+        if labeled is not None and (min_z_slices > 1 or min_vol > 0):
+            keep = (vols >= min_vol) & (z_span >= min_z_slices)
+            keep[0] = False
+            pred_cur = keep[labeled].astype(np.uint8)
+        else:
+            pred_cur = pred_3d
+
+        inter_3d = pred_cur & gt_3d
+        p_px_arr = pred_cur.sum(axis=(1, 2))
+        g_px_arr = gt_3d.sum(axis=(1, 2))
+        i_px_arr = inter_3d.sum(axis=(1, 2))
+
+        pix_tp += int(i_px_arr.sum())
+        pix_fp += int((p_px_arr - i_px_arr).sum())
+        pix_fn += int((g_px_arr - i_px_arr).sum())
+        pix_tn += int((patch_pixels - (p_px_arr + g_px_arr - i_px_arr)).sum())
+
+        g_pos = g_px_arr > 0
+        p_pos = p_px_arr > 0
+        sl_tp += int((g_pos & p_pos).sum())
+        sl_fp += int((~g_pos & p_pos).sum())
+        sl_fn += int((g_pos & ~p_pos).sum())
+        sl_tn += int((~g_pos & ~p_pos).sum())
 
     pix_tn += omitted_clean * patch_pixels
     return {
@@ -235,6 +230,28 @@ def evaluate_3d(
         "slice_confusion": {"TP": sl_tp, "FP": sl_fp, "FN": sl_fn, "TN": sl_tn},
         "pixel_level_pooled": _stats(pix_tp, pix_fp, pix_fn, pix_tn),
     }
+
+
+def evaluate_3d(
+    items: list[tuple[str, int, np.ndarray, np.ndarray, np.ndarray]],
+    runs: list[list[int]],
+    omitted_clean: int,
+    *,
+    w_opt: float,
+    threshold: float,
+    min_z_slices: int,
+    min_vol: int,
+) -> dict[str, Any]:
+    cached = _precompute_runs(items, runs, w_opt=w_opt, threshold=threshold)
+    return _score_cached_runs(
+        cached,
+        omitted_clean,
+        int(items[0][4].size),
+        w_opt=w_opt,
+        threshold=threshold,
+        min_z_slices=min_z_slices,
+        min_vol=min_vol,
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -270,14 +287,21 @@ def main(argv: list[str] | None = None) -> int:
     best_score = -1.0
     best_res: dict[str, Any] | None = None
 
+    patch_pixels = int(val_items[0][4].size)
+    total_pairs = len(args.weights_opt) * len(args.thresholds)
+    pair_idx = 0
+
     for w_opt in args.weights_opt:
         for thr in args.thresholds:
+            pair_idx += 1
+            cached = _precompute_runs(val_items, val_runs, w_opt=w_opt, threshold=thr)
+            pair_best = -1.0
             for min_z in args.min_z_slices:
                 for min_v in args.min_vols:
-                    res = evaluate_3d(
-                        val_items,
-                        val_runs,
+                    res = _score_cached_runs(
+                        cached,
                         val_omitted,
+                        patch_pixels,
                         w_opt=w_opt,
                         threshold=thr,
                         min_z_slices=min_z,
@@ -286,6 +310,8 @@ def main(argv: list[str] | None = None) -> int:
                     pix_f1 = res["pixel_level_pooled"]["f1_dice"]
                     sl_f1 = res["slice_level"]["f1_dice"]
                     score = pix_f1 if args.optimize_for == "pixel_f1" else sl_f1
+                    if score > pair_best:
+                        pair_best = score
                     rows.append({
                         "w_opt": w_opt,
                         "threshold": thr,
@@ -304,6 +330,7 @@ def main(argv: list[str] | None = None) -> int:
                     if score > best_score:
                         best_score = score
                         best_res = res
+            print(f"  [{pair_idx:02d}/{total_pairs:02d}] w_opt={w_opt:.2f} thr={thr:.2f} -> best_{args.optimize_for}={pair_best:.4f}", flush=True)
 
     assert best_res is not None
     sweep_df = pd.DataFrame(rows).sort_values(
