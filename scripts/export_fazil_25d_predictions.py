@@ -30,11 +30,11 @@ def _resolve(path: Path) -> Path:
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--run-dir", type=Path, default=ROOT / "outputs/fazil_unet_25d_s5")
+    ap.add_argument("--run-dir", type=Path, default=ROOT / "outputs/fazil_unet_25d_s7_v2")
     ap.add_argument("--output-dir", type=Path, default=None)
     ap.add_argument("--split", choices=("validation", "test", "train"), default="test")
     ap.add_argument("--threshold", type=float, default=None)
-    ap.add_argument("--tta", choices=("none", "4x", "8x"), default="4x")
+    ap.add_argument("--tta", choices=("none", "4x", "8x"), default="8x")
     ap.add_argument("--batch-size", type=int, default=32)
     ap.add_argument("--num-workers", type=int, default=4)
     ap.add_argument("--save-overlays-per-type", type=int, default=15)

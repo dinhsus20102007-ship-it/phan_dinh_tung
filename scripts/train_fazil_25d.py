@@ -195,10 +195,10 @@ def _augment_25d(stack: np.ndarray, mask: np.ndarray, rng: np.random.Generator) 
     out = np.ascontiguousarray(out)
     m = np.ascontiguousarray(m)
 
-    # 3. Synchronized 2D affine rotation (+/-15 deg) + scale (0.88-1.12x)
-    if rng.random() < 0.4:
-        angle_rad = float(np.deg2rad(rng.uniform(-15.0, 15.0)))
-        scale = float(rng.uniform(0.88, 1.12))
+    # 3. Synchronized 2D affine rotation (+/-20 deg) + scale (0.85-1.15x)
+    if rng.random() < 0.5:
+        angle_rad = float(np.deg2rad(rng.uniform(-20.0, 20.0)))
+        scale = float(rng.uniform(0.85, 1.15))
         ca, sa = np.cos(angle_rad), np.sin(angle_rad)
         mat = np.array([[ca, -sa], [sa, ca]], dtype=np.float64) / scale
         center = (np.array([h, w], dtype=np.float64) - 1.0) / 2.0
@@ -206,6 +206,17 @@ def _augment_25d(stack: np.ndarray, mask: np.ndarray, rng: np.random.Generator) 
         for ch in range(c_dim):
             out[ch] = affine_transform(out[ch], mat, offset=offset, order=1, mode="constant", cval=0.0)
         m = (affine_transform(m, mat, offset=offset, order=0, mode="constant", cval=0) > 0).astype(np.uint8)
+
+    # 3b. Slight outer Z-channel dropout (robustness to slice thickness & boundary slices)
+    if c_dim >= 5 and rng.random() < 0.15:
+        half = c_dim // 2
+        if rng.random() < 0.5:
+            out[0] = out[1]
+        if rng.random() < 0.5:
+            out[-1] = out[-2]
+        if c_dim >= 7 and rng.random() < 0.1:
+            out[1] = out[half - 1]
+            out[-2] = out[half + 1]
 
     # 4. Contrast / brightness jitter (consistent across Z channels)
     if rng.random() < 0.25:
@@ -340,33 +351,42 @@ class LIDC25DSliceDataset(Dataset):
 
 
 class PooledDiceFocalLoss(nn.Module):
-    """Pooled soft Dice + Binary Focal loss for small/faint lung nodules."""
+    """Pooled soft Dice + Binary Focal + Tversky loss for small/faint lung nodules."""
 
     def __init__(
         self,
         *,
-        dice_weight: float = 0.5,
-        focal_weight: float = 0.5,
+        dice_weight: float = 0.4,
+        focal_weight: float = 0.3,
+        tversky_weight: float = 0.3,
         alpha: float = 0.75,
         gamma: float = 2.0,
+        tversky_alpha: float = 0.4,
+        tversky_beta: float = 0.6,
     ) -> None:
         super().__init__()
         self.dice_weight = dice_weight
         self.focal_weight = focal_weight
+        self.tversky_weight = tversky_weight
         self.alpha = alpha
         self.gamma = gamma
+        self.tversky_alpha = tversky_alpha
+        self.tversky_beta = tversky_beta
 
     def forward(self, logits: torch.Tensor, target: torch.Tensor, smooth: float = 1.0) -> torch.Tensor:
         probs = torch.sigmoid(logits)
-        inter = (probs * target).sum()
-        denom = probs.sum() + target.sum()
-        dice_loss = 1.0 - (2.0 * inter + smooth) / (denom + smooth)
+        tp = (probs * target).sum()
+        fp = (probs * (1.0 - target)).sum()
+        fn = ((1.0 - probs) * target).sum()
+
+        dice_loss = 1.0 - (2.0 * tp + smooth) / (2.0 * tp + fp + fn + smooth)
+        tversky_loss = 1.0 - (tp + smooth) / (tp + self.tversky_alpha * fp + self.tversky_beta * fn + smooth)
 
         bce = F.binary_cross_entropy_with_logits(logits, target, reduction="none")
         pt = torch.where(target > 0.5, probs, 1.0 - probs)
         alpha_t = torch.where(target > 0.5, self.alpha, 1.0 - self.alpha)
         focal_loss = (alpha_t * ((1.0 - pt).clamp(min=0.0) ** self.gamma) * bce).mean()
-        return self.dice_weight * dice_loss + self.focal_weight * focal_loss
+        return self.dice_weight * dice_loss + self.focal_weight * focal_loss + self.tversky_weight * tversky_loss
 
 
 class ModelEMA:
@@ -536,23 +556,25 @@ def _plot_curves(csv_path: Path, out_path: Path, label: str) -> None:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--input-2d-root", type=Path, default=ROOT / "data/processed/lidc_full/export_preprocessed_2d_np3")
-    ap.add_argument("--output-dir", type=Path, default=ROOT / "outputs/fazil_unet_25d_s5")
+    ap.add_argument("--output-dir", type=Path, default=ROOT / "outputs/fazil_unet_25d_s7_v2")
     ap.add_argument("--prefer-lung-manifest", action="store_true", default=True)
     ap.add_argument("--no-prefer-lung-manifest", action="store_false", dest="prefer_lung_manifest")
-    ap.add_argument("--context-slices", type=int, default=5, help="Odd number of axial slices stacked as channels (e.g. 3 or 5).")
+    ap.add_argument("--context-slices", type=int, default=7, help="Odd number of axial slices stacked as channels (e.g. 3, 5, or 7).")
     ap.add_argument("--channels", type=int, nargs="+", default=[32, 64, 128, 256, 320])
-    ap.add_argument("--dropout", type=float, default=0.1)
+    ap.add_argument("--dropout", type=float, default=0.15)
     ap.add_argument("--hu-min", type=float, default=-1000.0)
     ap.add_argument("--hu-max", type=float, default=400.0)
     ap.add_argument("--patch-size", type=int, default=256)
     ap.add_argument("--train-neg-pos-ratio", type=float, default=2.0)
     ap.add_argument("--epochs", type=int, default=100)
+    ap.add_argument("--warmup-epochs", type=int, default=5)
     ap.add_argument("--batch-size", type=int, default=32)
+    ap.add_argument("--grad-accum", type=int, default=2, help="Gradient accumulation steps (effective batch = batch_size * grad_accum).")
     ap.add_argument("--lr", type=float, default=3e-4)
-    ap.add_argument("--weight-decay", type=float, default=1e-4)
+    ap.add_argument("--weight-decay", type=float, default=3e-4)
     ap.add_argument("--focal-alpha", type=float, default=0.75)
     ap.add_argument("--focal-gamma", type=float, default=2.0)
-    ap.add_argument("--ema-decay", type=float, default=0.995)
+    ap.add_argument("--ema-decay", type=float, default=0.996)
     ap.add_argument("--threshold", type=float, default=0.5)
     ap.add_argument("--num-workers", type=int, default=4)
     ap.add_argument("--seed", type=int, default=42)
@@ -630,7 +652,15 @@ def main(argv: list[str] | None = None) -> int:
     ema = ModelEMA(model, decay=args.ema_decay)
     criterion = PooledDiceFocalLoss(alpha=args.focal_alpha, gamma=args.focal_gamma).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(args.epochs, 1))
+
+    def _lr_lambda(ep_idx: int) -> float:
+        warmup = max(0, args.warmup_epochs)
+        if warmup > 0 and ep_idx < warmup:
+            return float(ep_idx + 1) / float(warmup)
+        progress = float(ep_idx - warmup) / float(max(1, args.epochs - warmup))
+        return max(0.0, 0.5 * (1.0 + math.cos(math.pi * min(1.0, progress))))
+
+    scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda=_lr_lambda)
     scaler = torch.amp.GradScaler("cuda", enabled=use_amp and amp_dtype == torch.float16)
 
     start_epoch = 1
@@ -689,29 +719,37 @@ def main(argv: list[str] | None = None) -> int:
                 "val_pos_overlap_recall", "val_neg_fp_rate", "epoch_sec",
             ])
 
+    grad_accum = max(1, int(args.grad_accum))
     for epoch in range(start_epoch, args.epochs + 1):
         t0 = time.time()
         model.train()
         tr_loss = 0.0
         n_tr = 0
-        for images, masks, _ in train_loader:
+        optimizer.zero_grad(set_to_none=True)
+        for step_idx, (images, masks, _) in enumerate(train_loader, 1):
             images = images.to(device, non_blocking=True)
             masks = masks.to(device, non_blocking=True)
-            optimizer.zero_grad(set_to_none=True)
             with torch.amp.autocast("cuda", enabled=use_amp, dtype=amp_dtype):
                 logits = model(images)
                 loss = criterion(logits, masks)
+                scaled_loss = loss / grad_accum
             if scaler.is_enabled():
-                scaler.scale(loss).backward()
-                scaler.unscale_(optimizer)
-                torch.nn.utils.clip_grad_norm_(model.parameters(), 12.0)
-                scaler.step(optimizer)
-                scaler.update()
+                scaler.scale(scaled_loss).backward()
             else:
-                loss.backward()
-                torch.nn.utils.clip_grad_norm_(model.parameters(), 12.0)
-                optimizer.step()
-            ema.update(model)
+                scaled_loss.backward()
+
+            if step_idx % grad_accum == 0 or step_idx == len(train_loader):
+                if scaler.is_enabled():
+                    scaler.unscale_(optimizer)
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), 12.0)
+                    scaler.step(optimizer)
+                    scaler.update()
+                else:
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), 12.0)
+                    optimizer.step()
+                optimizer.zero_grad(set_to_none=True)
+                ema.update(model)
+
             tr_loss += float(loss.item())
             n_tr += 1
 
