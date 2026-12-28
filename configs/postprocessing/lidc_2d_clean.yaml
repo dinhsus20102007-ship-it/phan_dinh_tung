@@ -1,0 +1,24 @@
+# 2-stage (2D slice -> 3D Z-continuity) denoising configuration for LIDC-IDRI 2D predictions.
+# Design choices:
+#   1C: 2D slice cleaning first, then 3D Z-continuity filtering across slices of the same series.
+#   2B: Morphological hole filling only (no opening/closing).
+#   3C: Filter components by size + peak/mean probability.
+#   4A: No spatial border or lung-mask filtering.
+#
+# Note: Final threshold & size parameters should be tuned on validation only by the model team.
+
+threshold: 0.50
+
+# Stage 1: 2D per-slice cleaning
+fill_holes_2d: true
+connectivity_2d: 2
+min_area_2d: 10
+min_component_max_prob_2d: 0.65
+min_component_mean_prob_2d: 0.0
+
+# Stage 2: 3D Z-continuity filtering
+connectivity_3d: 3
+min_z_slices: 2
+min_volume_3d: 20
+min_component_max_prob_3d: 0.70
+min_component_mean_prob_3d: 0.0

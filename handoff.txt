@@ -1,0 +1,33 @@
+Ghi chú bàn giao Postprocessing — LIDC-IDRI 2D (MONAI UNet Fazil, full 80 epoch)
+
+1. Trong file nén có gì?
+
+best_model.pth, run_config.json, metrics_log.csv, test_summary.json
+exported_predictions/prob_maps/{validation,test}/*.npz: chứa prob (float16, giá trị 0..1) và mask (uint8, 0/1) — chỉ cần dùng bộ này để tune postprocess trên CPU, không cần GPU
+exported_predictions/overlays/{validation,test}/{tp,fp,fn}/*.png: ảnh xem nhanh CT | GT | Prob | Pred
+exported_predictions/{validation,test}_predictions.csv & *_summary.json
+Báo cáo dữ liệu: download_summary.json, lung_filter_summary.json, normalization_stats.json, {validation,test}_lung.csv
+
+2. Cấu hình gốc (bắt buộc giữ khớp nếu inference lại)
+
+preprocess_mode = hu_window, hu_window = [-1000, 400]
+patch_size = 256, spacing = 1.0 × 1.0 mm, threshold mặc định = 0.5
+
+3. Số liệu baseline trước postprocess
+
+validation (31,212 lát):
+Slice-level: Acc=0.856, Prec=0.352, Rec=0.792, F1=0.487 (TP=2131, FP=3922, FN=561, TN=24598)
+Pixel-level pooled: Prec=0.542, Rec=0.724, F1/Dice=0.620, IoU=0.449
+test (30,414 lát):
+Slice-level: Acc=0.856, Prec=0.354, Rec=0.743, F1=0.480 (TP=2013, FP=3672, FN=698, TN=24031)
+Pixel-level pooled: Prec=0.475, Rec=0.588, F1/Dice=0.525, IoU=0.356
+
+4. Nhờ xử lý giúp (quan trọng)
+
+Mục tiêu chính: giảm FP (3,922 val / 3,672 test) để kéo Precision và F1/Dice lên, trong khi cố giữ Recall cao.
+Quy tắc bắt buộc: chỉ tune threshold và min_area trên tập validation, sau đó chốt tham số rồi chạy đúng 1 lần trên test (không tune trên test).
+Gợi ý thử:
+Quét threshold trong [0.5, 0.55, 0.6, 0.65, 0.7, 0.75, 0.8, 0.85]
+Lọc bỏ connected components nhỏ hơn min_area pixel (thử 5, 10, 15, 20, 30 px)
+Gửi lại bảng so sánh trước vs sau postprocess trên cả validation và test (cùng vài ảnh overlay đã làm sạch để đưa vào báo cáo).
+Lưu ý: prob_maps/*.npz hiện là các lát có GT > 0 hoặc pred > 0 hoặc max_prob >= 0.1. Các lát sạch hoàn toàn còn lại (max_prob < 0.1) mặc định là TN khi tính slice_level Accuracy / Specificity.
